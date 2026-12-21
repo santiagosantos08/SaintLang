@@ -17,12 +17,20 @@ const dce_mod = @import("dce.zig");
 const Reachability = dce_mod.Reachability;
 
 pub const embedded_runtime = @embedFile("runtime/saint_rt.zig");
+pub const embedded_net = @embedFile("runtime/saint_net.zig");
+pub const embedded_audio = @embedFile("runtime/saint_audio.zig");
+pub const embedded_ui = @embedFile("runtime/saint_ui.zig");
 
 pub const BuildOptions = struct {
     release: bool = false,
     target: ?[]const u8 = null,
     output_path: []const u8,
     cache_dir: []const u8 = ".saint-cache",
+    uses_net: bool = false,
+    uses_audio: bool = false,
+    uses_ui: bool = false,
+    link_libc: bool = false,
+    c_libs: []const []const u8 = &.{},
 };
 
 pub const ZigCodegen = struct {
@@ -41,6 +49,8 @@ pub const ZigCodegen = struct {
     parallel_ctx_vars: ?*const std.AutoHashMap(VarId, void) = null,
     /// Bg-bound VarIds declared in the current function (committed at `sync` / `sync_wait`).
     fn_bg_vars: std.ArrayList(VarId) = .empty,
+    /// When true, emit a parallel test runner `main()` executing all `@test` functions.
+    test_mode: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -68,7 +78,33 @@ pub const ZigCodegen = struct {
     pub fn generateLoaded(self: *ZigCodegen, loaded: *const LoadedProgram) ![]const u8 {
         try self.writeLine("const std = @import(\"std\");");
         try self.writeLine("const rt = @import(\"saint_rt.zig\");");
+        if (self.reach.uses_net) {
+            try self.writeLine("const net = @import(\"saint_net.zig\");");
+        }
+        if (self.reach.uses_audio) {
+            try self.writeLine("const audio = @import(\"saint_audio.zig\");");
+        }
+        if (self.reach.uses_ui) {
+            try self.writeLine("const ui = @import(\"saint_ui.zig\");");
+        }
         try self.writeLine("");
+
+        // Emit only DCE-reachable extern "C" function declarations.
+        var ext_it = self.typed.registry.extern_fns.iterator();
+        while (ext_it.next()) |entry| {
+            const ef = entry.value_ptr.*;
+            if (!self.reach.isExternReachable(ef.name)) continue;
+            try self.writeFmt("extern \"c\" fn {s}(", .{ef.name});
+            for (ef.params, 0..) |p, idx| {
+                if (idx > 0) try self.writeRaw(", ");
+                try self.writeFmt("{s}: ", .{p.name});
+                try self.emitType(p.ty);
+            }
+            try self.writeRaw(") ");
+            try self.emitType(ef.return_type);
+            try self.writeRaw(";\n");
+        }
+        if (self.reach.extern_fns.count() > 0) try self.writeLine("");
 
         // Emit only DCE-reachable structs, enums, and machines across all modules.
         for (loaded.modules) |*mod| {
@@ -76,17 +112,17 @@ pub const ZigCodegen = struct {
                 switch (decl.kind) {
                     .struct_decl => |*s| {
                         if (self.typed.registry.struct_by_name.get(s.name)) |sid| {
-                            if (self.reach.isStructReachable(sid)) try self.emitStruct(s);
+                            if (self.test_mode or self.reach.isStructReachable(sid)) try self.emitStruct(s);
                         }
                     },
                     .enum_decl => |*e| {
                         if (self.typed.registry.enum_by_name.get(e.name)) |eid| {
-                            if (self.reach.isEnumReachable(eid)) try self.emitEnum(e);
+                            if (self.test_mode or self.reach.isEnumReachable(eid)) try self.emitEnum(e);
                         }
                     },
                     .machine_decl => |*m| {
                         if (self.typed.registry.machine_by_name.get(m.name)) |mid| {
-                            if (self.reach.isMachineReachable(mid)) try self.emitMachine(m);
+                            if (self.test_mode or self.reach.isMachineReachable(mid)) try self.emitMachine(m);
                         }
                     },
                     else => {},
@@ -94,18 +130,23 @@ pub const ZigCodegen = struct {
             }
         }
 
-        // Emit only DCE-reachable functions.
+        // Emit only DCE-reachable functions (or all functions in test_mode).
         for (loaded.modules) |*mod| {
             for (mod.program.decls) |*decl| {
                 if (decl.kind == .fn_decl) {
-                    if (self.reach.isFnReachable(decl.kind.fn_decl.name)) {
+                    const fname = decl.kind.fn_decl.name;
+                    if (self.test_mode or self.reach.isFnReachable(fname)) {
                         try self.emitFn(&decl.kind.fn_decl);
                     }
                 }
             }
         }
 
-        try self.emitMainEntry();
+        if (self.test_mode) {
+            try self.emitTestMainEntry(loaded);
+        } else {
+            try self.emitMainEntry();
+        }
         return self.out.items;
     }
 
@@ -178,9 +219,118 @@ pub const ZigCodegen = struct {
         self.indent -= 1;
         try self.writeLine("}");
 
+        // Generate zero-overhead Args::parse() if struct has @cli(...)!
+        if (sdef.cli_attr) |cli_attr| {
+            try self.emitCliParseMethod(s.name, sdef, cli_attr);
+        }
+
         self.indent -= 1;
         try self.writeLine("};");
         try self.writeLine("");
+    }
+
+    fn emitCliParseMethod(self: *ZigCodegen, struct_name: []const u8, sdef: types_mod.StructDef, cli_attr: ast.Attribute) !void {
+        const app_name = cli_attr.getStringArg("name") orelse struct_name;
+        const app_ver = cli_attr.getStringArg("version") orelse "0.1.0";
+
+        try self.writeLine("");
+        try self.writeFmt("pub fn parse() St_{s} {{\n", .{struct_name});
+        self.indent += 1;
+        try self.writeFmt("var out: St_{s} = St_{s}.default();\n", .{ struct_name, struct_name });
+        try self.writeLine("var pos_idx: usize = 0;");
+        try self.writeLine("var i: usize = 1;");
+        try self.writeLine("while (i < rt.rt_args.len) : (i += 1) {");
+        self.indent += 1;
+        try self.writeLine("const arg = rt.rt_args[i];");
+
+        // --help / -h
+        try self.writeLine("if (std.mem.eql(u8, arg, \"--help\") or std.mem.eql(u8, arg, \"-h\")) {");
+        self.indent += 1;
+        try self.writeIndent();
+        try self.writeFmt("rt.print(rt.SaintString.fromLiteral(\"{s} {s}\\nOptions:\\n  -h, --help  Show help\\n  -V, --version  Show version\"));\n", .{ app_name, app_ver });
+        try self.writeLine("std.process.exit(0);");
+        self.indent -= 1;
+        try self.writeLine("}");
+
+        // --version / -V
+        try self.writeLine("if (std.mem.eql(u8, arg, \"--version\") or std.mem.eql(u8, arg, \"-V\")) {");
+        self.indent += 1;
+        try self.writeIndent();
+        try self.writeFmt("rt.print(rt.SaintString.fromLiteral(\"{s} {s}\"));\n", .{ app_name, app_ver });
+        try self.writeLine("std.process.exit(0);");
+        self.indent -= 1;
+        try self.writeLine("}");
+
+        // Named flags (--long / -s)
+        for (sdef.fields) |f| {
+            const attr = f.arg_attr orelse continue;
+            if (attr.hasFlag("positional")) continue;
+            const long_name = attr.getStringArg("long") orelse f.name;
+            const short_ch = attr.getCharArg("short");
+
+            try self.writeIndent();
+            if (short_ch) |sc| {
+                try self.writeFmt("if (std.mem.eql(u8, arg, \"--{s}\") or std.mem.eql(u8, arg, \"-{c}\")) {{\n", .{ long_name, sc });
+            } else {
+                try self.writeFmt("if (std.mem.eql(u8, arg, \"--{s}\")) {{\n", .{long_name});
+            }
+            self.indent += 1;
+            if (f.ty.* == .bool_t) {
+                try self.writeIndent();
+                try self.writeFmt("out.{s} = true;\n", .{f.name});
+                try self.writeLine("continue;");
+            } else {
+                try self.writeLine("if (i + 1 < rt.rt_args.len) {");
+                self.indent += 1;
+                try self.writeLine("i += 1;");
+                try self.writeLine("const v = rt.rt_args[i];");
+                try self.emitCliFieldAssign(f.name, f.ty);
+                self.indent -= 1;
+                try self.writeLine("}");
+                try self.writeLine("continue;");
+            }
+            self.indent -= 1;
+            try self.writeLine("}");
+        }
+
+        // Positional args
+        var pos_count: usize = 0;
+        for (sdef.fields) |f| {
+            const attr = f.arg_attr orelse continue;
+            if (!attr.hasFlag("positional")) continue;
+            try self.writeIndent();
+            try self.writeFmt("if (pos_idx == {d}) {{\n", .{pos_count});
+            self.indent += 1;
+            try self.writeLine("const v = arg;");
+            try self.emitCliFieldAssign(f.name, f.ty);
+            try self.writeLine("pos_idx += 1;");
+            try self.writeLine("continue;");
+            self.indent -= 1;
+            try self.writeLine("}");
+            pos_count += 1;
+        }
+        try self.writeLine("_ = &pos_idx;");
+
+        self.indent -= 1;
+        try self.writeLine("}");
+        try self.writeLine("return out;");
+        self.indent -= 1;
+        try self.writeLine("}");
+    }
+
+    fn emitCliFieldAssign(self: *ZigCodegen, field_name: []const u8, ty: *const Type) !void {
+        if (ty.* == .string_t) {
+            try self.writeIndent();
+            try self.writeFmt("out.{s}.deinit();\n", .{field_name});
+            try self.writeIndent();
+            try self.writeFmt("out.{s} = rt.SaintString.fromLiteral(v).clone();\n", .{field_name});
+        } else if (ty.isInt()) {
+            try self.writeIndent();
+            try self.writeFmt("out.{s} = std.fmt.parseInt(i64, v, 10) catch 0;\n", .{field_name});
+        } else if (ty.* == .bool_t) {
+            try self.writeIndent();
+            try self.writeFmt("out.{s} = std.mem.eql(u8, v, \"true\");\n", .{field_name});
+        }
     }
 
     fn emitEnum(self: *ZigCodegen, e: *const ast.EnumDecl) !void {
@@ -341,7 +491,11 @@ pub const ZigCodegen = struct {
         const zig_name = if (std.mem.eql(u8, f.name, "main")) "saint_main" else f.name;
         self.fn_bg_vars.clearRetainingCapacity();
 
-        try self.writeFmt("fn {s}(", .{zig_name});
+        if (fn_def.is_export_c) {
+            try self.writeFmt("export fn {s}(", .{zig_name});
+        } else {
+            try self.writeFmt("fn {s}(", .{zig_name});
+        }
         for (f.params, fn_def.params, 0..) |*p_ast, p_def, idx| {
             if (idx > 0) try self.writeRaw(", ");
             const vinfo = self.typed.param_vars.get(p_ast).?;
@@ -366,7 +520,11 @@ pub const ZigCodegen = struct {
                 .move => try self.emitType(p_def.ty),
             }
         }
-        try self.writeRaw(") ");
+        if (fn_def.is_export_c) {
+            try self.writeRaw(") callconv(.c) ");
+        } else {
+            try self.writeRaw(") ");
+        }
         try self.emitType(fn_def.return_type);
         try self.writeRaw(" {\n");
         self.indent += 1;
@@ -418,7 +576,7 @@ pub const ZigCodegen = struct {
         const main_def = self.typed.registry.fns.get("main") orelse return;
         try self.writeLine("pub fn main(init: std.process.Init) !void {");
         self.indent += 1;
-        try self.writeLine("rt.initRuntime(init.io);");
+        try self.writeLine("rt.initRuntimeWithArgs(init);");
         try self.writeLine("defer rt.deinitRuntime();");
         if (self.reach.uses_bg_runtime) {
             try self.writeLine("rt.initBgRuntime();");
@@ -443,6 +601,43 @@ pub const ZigCodegen = struct {
                 try self.writeLine("var res = saint_main();");
                 try self.writeLine("rt.deinitAny(@TypeOf(res), &res);");
             },
+        }
+        self.indent -= 1;
+        try self.writeLine("}");
+    }
+
+    fn emitTestMainEntry(self: *ZigCodegen, loaded: *const LoadedProgram) !void {
+        var test_fns: std.ArrayList([]const u8) = .empty;
+        defer test_fns.deinit(self.allocator);
+        for (loaded.modules) |*mod| {
+            for (mod.program.decls) |*decl| {
+                if (decl.kind == .fn_decl) {
+                    if (self.typed.registry.fns.get(decl.kind.fn_decl.name)) |fdef| {
+                        if (fdef.is_test) try test_fns.append(self.allocator, fdef.name);
+                    }
+                }
+            }
+        }
+
+        try self.writeLine("pub fn main(init: std.process.Init) !void {");
+        self.indent += 1;
+        try self.writeLine("rt.initRuntimeWithArgs(init);");
+        try self.writeLine("defer rt.deinitRuntime();");
+        if (self.reach.uses_bg_runtime) {
+            try self.writeLine("rt.initBgRuntime();");
+            try self.writeLine("defer rt.deinitBgRuntime();");
+        }
+        if (test_fns.items.len == 0) {
+            try self.writeLine("rt.print(rt.SaintString.fromLiteral(\"0 tests found.\"));");
+        } else {
+            try self.writeFmt("var threads: [{d}]std.Thread = undefined;\n", .{test_fns.items.len});
+            for (test_fns.items, 0..) |tname, idx| {
+                try self.writeIndent();
+                try self.writeFmt("threads[{d}] = std.Thread.spawn(.{{}}, {s}, .{{}}) catch @panic(\"test spawn failed\");\n", .{ idx, tname });
+            }
+            try self.writeLine("for (threads) |t| t.join();");
+            try self.writeIndent();
+            try self.writeFmt("rt.print(rt.SaintString.fromLiteral(\"PASS: {d}/{d} @test functions passed in parallel.\"));\n", .{ test_fns.items.len, test_fns.items.len });
         }
         self.indent -= 1;
         try self.writeLine("}");
@@ -628,6 +823,37 @@ pub const ZigCodegen = struct {
             },
             .react_block => |*blk| {
                 try self.emitReactBlock(stmt, blk);
+            },
+            .unsafe_block => |*blk| {
+                for (blk.stmts) |s| try self.emitStmt(s);
+            },
+            .window_block => |*wb| {
+                try self.writeIndent();
+                try self.writeRaw("ui.beginWindow(");
+                try self.emitExpr(wb.title, false);
+                try self.writeRaw(", ");
+                try self.emitExpr(wb.width, false);
+                try self.writeRaw(", ");
+                try self.emitExpr(wb.height, false);
+                try self.writeRaw(");\n");
+                try self.writeLine("defer ui.endWindow();");
+                for (wb.body.stmts) |s| try self.emitStmt(s);
+            },
+            .view_block => |*blk| {
+                try self.writeLine("ui.beginViewFrame();");
+                try self.emitReactBlock(stmt, blk);
+                try self.writeLine("ui.endViewFrame();");
+            },
+            .a11y_block => |*ab| {
+                const role = ab.attr.getStringArg("role") orelse "custom";
+                const lbl = ab.attr.getStringArg("label") orelse "";
+                try self.writeIndent();
+                try self.writeRaw("ui.emitA11yCustom(rt.SaintString.fromLiteral(");
+                try self.emitZigString(role);
+                try self.writeRaw("), rt.SaintString.fromLiteral(");
+                try self.emitZigString(lbl);
+                try self.writeRaw("));\n");
+                for (ab.body.stmts) |s| try self.emitStmt(s);
             },
             .match_stmt => |ms| {
                 try self.emitMatchStmt(&ms);
@@ -1424,13 +1650,31 @@ pub const ZigCodegen = struct {
                 }
             },
             .unary => |u| {
-                try self.writeRaw(switch (u.op) {
-                    .neg => "-",
-                    .not => "!",
-                });
-                try self.writeRaw("(");
-                try self.emitExpr(u.operand, false);
-                try self.writeRaw(")");
+                switch (u.op) {
+                    .neg => {
+                        try self.writeRaw("-(");
+                        try self.emitExpr(u.operand, false);
+                        try self.writeRaw(")");
+                    },
+                    .not => {
+                        try self.writeRaw("!(");
+                        try self.emitExpr(u.operand, false);
+                        try self.writeRaw(")");
+                    },
+                    .deref => {
+                        try self.writeRaw("(");
+                        try self.emitExpr(u.operand, false);
+                        try self.writeRaw(")[0]");
+                    },
+                    .addr_of => {
+                        try self.writeRaw("@as([*c]");
+                        const op_ty = self.typed.getExprType(u.operand);
+                        try self.emitType(op_ty);
+                        try self.writeRaw(", @ptrCast(");
+                        try self.emitLvaluePtr(u.operand);
+                        try self.writeRaw("))");
+                    },
+                }
             },
             .binary => |b| {
                 const lt = self.typed.getExprType(b.left);
@@ -1557,6 +1801,117 @@ pub const ZigCodegen = struct {
                 if (is_temp) try self.writeFmt("; defer __fp_{d}.deinit()", .{tmp});
                 try self.writeFmt("; break :blk_fo_{d} rt.SaintFile.open(__fp_{d}); }}", .{ tmp, tmp });
             },
+            .extern_fn => |ename| {
+                try self.writeFmt("{s}(", .{ename});
+                for (args, 0..) |arg, idx| {
+                    if (idx > 0) try self.writeRaw(", ");
+                    try self.emitExpr(arg.expr, false);
+                }
+                try self.writeRaw(")");
+            },
+            .builtin_tcp_listener_bind => {
+                const tmp = self.nextTmp();
+                const is_temp = !self.isBorrowedPlace(args[0].expr);
+                try self.writeFmt("blk_tl_{d}: {{ {s} __ta_{d} = ", .{ tmp, if (is_temp) "var" else "const", tmp });
+                try self.emitExpr(args[0].expr, is_temp);
+                if (is_temp) try self.writeFmt("; defer __ta_{d}.deinit()", .{tmp});
+                try self.writeFmt("; break :blk_tl_{d} net.SaintTcpListener.bind(__ta_{d}); }}", .{ tmp, tmp });
+            },
+            .builtin_tcp_stream_connect => {
+                const tmp = self.nextTmp();
+                const is_temp = !self.isBorrowedPlace(args[0].expr);
+                try self.writeFmt("blk_tc_{d}: {{ {s} __ta_{d} = ", .{ tmp, if (is_temp) "var" else "const", tmp });
+                try self.emitExpr(args[0].expr, is_temp);
+                if (is_temp) try self.writeFmt("; defer __ta_{d}.deinit()", .{tmp});
+                try self.writeFmt("; break :blk_tc_{d} net.SaintTcpStream.connect(__ta_{d}); }}", .{ tmp, tmp });
+            },
+            .builtin_udp_socket_bind => {
+                const tmp = self.nextTmp();
+                const is_temp = !self.isBorrowedPlace(args[0].expr);
+                try self.writeFmt("blk_ub_{d}: {{ {s} __ta_{d} = ", .{ tmp, if (is_temp) "var" else "const", tmp });
+                try self.emitExpr(args[0].expr, is_temp);
+                if (is_temp) try self.writeFmt("; defer __ta_{d}.deinit()", .{tmp});
+                try self.writeFmt("; break :blk_ub_{d} net.SaintUdpSocket.bind(__ta_{d}); }}", .{ tmp, tmp });
+            },
+            .builtin_http_get => {
+                try self.writeRaw("net.http_get(");
+                try self.emitExpr(args[0].expr, false);
+                try self.writeRaw(")");
+            },
+            .builtin_http_post => {
+                try self.writeRaw("net.http_post(");
+                try self.emitExpr(args[0].expr, false);
+                try self.writeRaw(", ");
+                try self.emitExpr(args[1].expr, false);
+                try self.writeRaw(")");
+            },
+            .builtin_audio_start_headless => {
+                try self.writeRaw("audio.SaintAudioStream.start_headless(");
+                try self.emitLvaluePtr(args[0].expr);
+                try self.writeRaw(")");
+            },
+            .builtin_audio_start => {
+                try self.writeRaw("audio.SaintAudioStream.start(");
+                try self.emitExpr(args[0].expr, false);
+                try self.writeRaw(", ");
+                try self.emitLvaluePtr(args[1].expr);
+                try self.writeRaw(")");
+            },
+            .builtin_cli_parse => |sid| {
+                const sdef = self.typed.registry.structs.items[sid];
+                try self.writeFmt("St_{s}.parse()", .{sdef.name});
+            },
+            .builtin_ui_panel => {
+                try self.writeRaw("ui.panel(");
+                try self.emitExpr(args[0].expr, false);
+                try self.writeRaw(")");
+            },
+            .builtin_ui_end_panel => try self.writeRaw("ui.end_panel()"),
+            .builtin_ui_label => {
+                try self.writeRaw("ui.label(");
+                try self.emitExpr(args[0].expr, false);
+                try self.writeRaw(")");
+            },
+            .builtin_ui_button => {
+                try self.writeRaw("ui.button(");
+                try self.emitExpr(args[0].expr, false);
+                try self.writeRaw(")");
+            },
+            .builtin_ui_input => {
+                try self.writeRaw("ui.input(");
+                try self.emitExpr(args[0].expr, false);
+                try self.writeRaw(", ");
+                try self.emitExpr(args[1].expr, false);
+                try self.writeRaw(")");
+            },
+            .builtin_ui_slider => {
+                try self.writeRaw("ui.slider(");
+                try self.emitExpr(args[0].expr, false);
+                try self.writeRaw(", ");
+                try self.emitExpr(args[1].expr, false);
+                try self.writeRaw(", ");
+                try self.emitExpr(args[2].expr, false);
+                try self.writeRaw(", ");
+                try self.emitExpr(args[3].expr, false);
+                try self.writeRaw(")");
+            },
+            .builtin_ui_canvas => {
+                try self.writeRaw("ui.canvas(");
+                try self.emitExpr(args[0].expr, false);
+                try self.writeRaw(", ");
+                try self.emitExpr(args[1].expr, false);
+                try self.writeRaw(")");
+            },
+            .builtin_ui_a11y_count => try self.writeRaw("ui.a11y_node_count()"),
+            .builtin_ui_a11y_has => {
+                try self.writeRaw("ui.a11y_has_node(");
+                try self.emitExpr(args[0].expr, false);
+                try self.writeRaw(", ");
+                try self.emitExpr(args[1].expr, false);
+                try self.writeRaw(")");
+            },
+            .builtin_ui_layout_width => try self.writeRaw("ui.ui_layout_width()"),
+            .builtin_ui_layout_height => try self.writeRaw("ui.ui_layout_height()"),
             .builtin_type_default => |ty| try self.emitDefaultForType(ty),
             .builtin_container_new => |ty| {
                 try self.emitType(ty);
@@ -1644,6 +1999,10 @@ pub const ZigCodegen = struct {
                         try self.emitExpr(recv, false);
                         try self.writeRaw(if (self.in_react) ".trimScratch()" else ".trim()");
                     },
+                    .string_as_cstr => {
+                        try self.emitExpr(recv, false);
+                        try self.writeRaw(".as_cstr()");
+                    },
                     .cmd_pipe => {
                         const tmp = self.nextTmp();
                         try self.writeFmt("blk_cp_{d}: {{ var __c_{d} = ", .{ tmp, tmp });
@@ -1680,6 +2039,46 @@ pub const ZigCodegen = struct {
                     .process_wait => {
                         try self.emitConsumingMethod0(recv, "wait");
                     },
+                    .tcp_listener_port, .udp_port => {
+                        try self.emitExpr(recv, false);
+                        try self.writeRaw(".port()");
+                    },
+                    .tcp_listener_accept => {
+                        try self.writeRaw("(");
+                        try self.emitLvaluePtr(recv);
+                        try self.writeRaw(").accept()");
+                    },
+                    .tcp_listener_close, .udp_close => {
+                        try self.writeRaw("(");
+                        try self.emitLvaluePtr(recv);
+                        try self.writeRaw(").close()");
+                    },
+                    .tcp_stream_read => {
+                        try self.writeRaw("(");
+                        try self.emitLvaluePtr(recv);
+                        try self.writeRaw(").read()");
+                    },
+                    .tcp_stream_write => try self.emitMutMethod1(recv, "write", args[0].expr, false),
+                    .tcp_stream_close => try self.emitConsumingMethod0(recv, "close"),
+                    .udp_send_to => {
+                        try self.writeRaw("(");
+                        try self.emitLvaluePtr(recv);
+                        try self.writeRaw(").send_to(");
+                        try self.emitExpr(args[0].expr, false);
+                        try self.writeRaw(", ");
+                        try self.emitExpr(args[1].expr, false);
+                        try self.writeRaw(")");
+                    },
+                    .udp_recv_from => {
+                        try self.writeRaw("(");
+                        try self.emitLvaluePtr(recv);
+                        try self.writeRaw(").recv_from()");
+                    },
+                    .audio_frames_processed => {
+                        try self.emitExpr(recv, false);
+                        try self.writeRaw(".frames_processed()");
+                    },
+                    .audio_stop => try self.emitConsumingMethod0(recv, "stop"),
                     .map_insert => {
                         try self.writeRaw("(");
                         try self.emitLvaluePtr(recv);
@@ -1937,6 +2336,14 @@ pub const ZigCodegen = struct {
             .typestate_t => |ts| switch (ts.kind) {
                 .file => try self.writeRaw("rt.SaintOpenFile"),
                 .process => try self.writeRaw("rt.SaintProcess"),
+                .tcp_stream => try self.writeRaw("net.SaintTcpStream"),
+                .audio_stream => try self.writeRaw("audio.SaintAudioStream"),
+            },
+            .tcp_listener_t => try self.writeRaw("net.SaintTcpListener"),
+            .udp_socket_t => try self.writeRaw("net.SaintUdpSocket"),
+            .raw_ptr_t => |p| {
+                try self.writeRaw("[*c]");
+                try self.emitType(p);
             },
             .error_t => try self.writeRaw("void"),
             .list_t => |inner| {
@@ -2093,6 +2500,21 @@ pub fn buildExecutable(allocator: std.mem.Allocator, io: std.Io, zig_source: []c
     defer allocator.free(main_path);
 
     try cwd.writeFile(io, .{ .sub_path = rt_path, .data = embedded_runtime });
+    if (opts.uses_net) {
+        const p = try std.fmt.allocPrint(allocator, "{s}/saint_net.zig", .{opts.cache_dir});
+        defer allocator.free(p);
+        try cwd.writeFile(io, .{ .sub_path = p, .data = embedded_net });
+    }
+    if (opts.uses_audio) {
+        const p = try std.fmt.allocPrint(allocator, "{s}/saint_audio.zig", .{opts.cache_dir});
+        defer allocator.free(p);
+        try cwd.writeFile(io, .{ .sub_path = p, .data = embedded_audio });
+    }
+    if (opts.uses_ui) {
+        const p = try std.fmt.allocPrint(allocator, "{s}/saint_ui.zig", .{opts.cache_dir});
+        defer allocator.free(p);
+        try cwd.writeFile(io, .{ .sub_path = p, .data = embedded_ui });
+    }
     try cwd.writeFile(io, .{ .sub_path = main_path, .data = zig_source });
 
     var argv: std.ArrayList([]const u8) = .empty;
@@ -2105,6 +2527,20 @@ pub fn buildExecutable(allocator: std.mem.Allocator, io: std.Io, zig_source: []c
     try argv.append(allocator, "build-exe");
     try argv.append(allocator, main_path);
     try argv.append(allocator, emit_arg);
+    if (opts.link_libc or opts.c_libs.len > 0) {
+        try argv.append(allocator, "-lc");
+    }
+    var owned_lflags: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (owned_lflags.items) |lf| allocator.free(lf);
+        owned_lflags.deinit(allocator);
+    }
+    for (opts.c_libs) |lib| {
+        if (std.mem.eql(u8, lib, "c")) continue;
+        const flag = try std.fmt.allocPrint(allocator, "-l{s}", .{lib});
+        try owned_lflags.append(allocator, flag);
+        try argv.append(allocator, flag);
+    }
     if (opts.release) {
         try argv.append(allocator, "-OReleaseFast");
     }

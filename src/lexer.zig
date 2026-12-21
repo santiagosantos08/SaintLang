@@ -284,13 +284,7 @@ pub const Lexer = struct {
                     _ = self.advance();
                     break :blk self.makeToken(.amp_amp, start_pos, start_line, start_col);
                 }
-                self.diags.reportError(.{
-                    .file_id = self.file_id,
-                    .line = start_line,
-                    .col = start_col,
-                    .len = 1,
-                }, "unexpected character '&' (did you mean '&&'?)", .{});
-                break :blk self.makeToken(.invalid, start_pos, start_line, start_col);
+                break :blk self.makeToken(.amp, start_pos, start_line, start_col);
             },
             '|' => blk: {
                 if (self.peek() == '|') {
@@ -414,7 +408,7 @@ test "lexer ASI and nested comments" {
         \\// line comment
         \\/* outer /* inner */ still outer */
         \\let x = 10_000
-        \\view
+        \\type
     ;
     const fid = try diags.addFile("test.st", src);
     var lexer = Lexer.init(gpa, fid, src, &diags);
@@ -428,6 +422,6 @@ test "lexer ASI and nested comments" {
     try std.testing.expectEqual(Token.Kind.int_lit, toks[3].kind);
     try std.testing.expectEqual(Token.Kind.semicolon, toks[4].kind);
     try std.testing.expect(toks[4].is_virtual);
-    try std.testing.expectEqual(Token.Kind.kw_view, toks[5].kind);
+    try std.testing.expectEqual(Token.Kind.kw_type, toks[5].kind);
     try std.testing.expect(Token.isReservedFuture(toks[5].kind));
 }

@@ -12,9 +12,69 @@ pub const ImportDecl = struct {
     span: Span,
 };
 
+pub const AttrArg = struct {
+    name: ?[]const u8 = null, // null for flag-style args like @arg(positional)
+    value: Value,
+    span: Span,
+
+    pub const Value = union(enum) {
+        flag: []const u8,
+        string_lit: []const u8,
+        char_lit: u8,
+        int_lit: i64,
+        bool_lit: bool,
+    };
+};
+
+pub const Attribute = struct {
+    name: []const u8,
+    args: []const AttrArg = &.{},
+    span: Span,
+
+    pub fn getStringArg(self: Attribute, key: []const u8) ?[]const u8 {
+        for (self.args) |a| {
+            if (a.name != null and std.mem.eql(u8, a.name.?, key) and a.value == .string_lit) {
+                return a.value.string_lit;
+            }
+        }
+        return null;
+    }
+
+    pub fn getCharArg(self: Attribute, key: []const u8) ?u8 {
+        for (self.args) |a| {
+            if (a.name != null and std.mem.eql(u8, a.name.?, key) and a.value == .char_lit) {
+                return a.value.char_lit;
+            }
+        }
+        return null;
+    }
+
+    pub fn hasFlag(self: Attribute, flag: []const u8) bool {
+        for (self.args) |a| {
+            if (a.value == .flag and std.mem.eql(u8, a.value.flag, flag)) return true;
+        }
+        return false;
+    }
+};
+
+pub const ExternFnDecl = struct {
+    name: []const u8,
+    params: []const Param,
+    return_type: ?*TypeExpr,
+    span: Span,
+};
+
+pub const ExternBlock = struct {
+    abi: []const u8, // "C"
+    library: ?[]const u8, // e.g., "c", "m", "SDL3"
+    fns: []const ExternFnDecl,
+    span: Span,
+};
+
 pub const TopDecl = struct {
     is_pub: bool,
     attr: ?[]const u8 = null,
+    attr_full: ?Attribute = null,
     kind: Kind,
     span: Span,
 
@@ -23,6 +83,7 @@ pub const TopDecl = struct {
         struct_decl: StructDecl,
         enum_decl: EnumDecl,
         machine_decl: MachineDecl,
+        extern_block: ExternBlock,
         comptime_assert: *Expr,
     };
 };
@@ -35,6 +96,7 @@ pub const StructDecl = struct {
 };
 
 pub const FieldDecl = struct {
+    attr: ?Attribute = null,
     name: []const u8,
     type_expr: *TypeExpr,
     default_value: ?*Expr,
@@ -128,6 +190,7 @@ pub const AssignOp = enum {
 pub const Stmt = struct {
     kind: Kind,
     attr: ?[]const u8 = null, // e.g. @runtime_check, @warn_lock
+    attr_full: ?Attribute = null, // e.g. @a11y(role: "...", label: "...")
     span: Span,
 
     pub const Kind = union(enum) {
@@ -144,6 +207,22 @@ pub const Stmt = struct {
         parallel_for: ForStmt,
         sync_stmt: SyncKind,
         react_block: Block,
+        unsafe_block: Block,
+        window_block: WindowBlock,
+        view_block: Block,
+        a11y_block: A11yBlock,
+    };
+
+    pub const WindowBlock = struct {
+        title: *Expr,
+        width: *Expr,
+        height: *Expr,
+        body: Block,
+    };
+
+    pub const A11yBlock = struct {
+        attr: Attribute,
+        body: Block,
     };
 
     pub const SyncKind = enum {
@@ -182,6 +261,7 @@ pub const Stmt = struct {
         is_inout: bool,
         binding: []const u8,
         iterable: *Expr,
+        key_expr: ?*Expr = null,
         body: Block,
     };
 
@@ -231,6 +311,8 @@ pub const Pattern = struct {
 pub const UnaryOp = enum {
     neg,
     not,
+    deref,
+    addr_of,
 };
 
 pub const BinaryOp = enum {

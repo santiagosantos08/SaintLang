@@ -30,11 +30,31 @@ pub const RangeBound = struct {
 
 pub const CallTarget = union(enum) {
     user_fn: []const u8,
+    extern_fn: []const u8,
     builtin_print,
     builtin_cmd,
     builtin_file_read_text,
     builtin_file_write_text,
     builtin_file_open,
+    builtin_tcp_listener_bind,
+    builtin_tcp_stream_connect,
+    builtin_udp_socket_bind,
+    builtin_http_get,
+    builtin_http_post,
+    builtin_audio_start,
+    builtin_audio_start_headless,
+    builtin_cli_parse: StructId,
+    builtin_ui_panel,
+    builtin_ui_end_panel,
+    builtin_ui_label,
+    builtin_ui_button,
+    builtin_ui_input,
+    builtin_ui_slider,
+    builtin_ui_canvas,
+    builtin_ui_a11y_count,
+    builtin_ui_a11y_has,
+    builtin_ui_layout_width,
+    builtin_ui_layout_height,
     builtin_type_default: *const Type,
     builtin_container_new: *const Type,
     builtin_atomic_new: *const Type,
@@ -54,6 +74,7 @@ pub const CallTarget = union(enum) {
         string_len,
         string_trim,
         string_to_owned,
+        string_as_cstr,
         cmd_pipe,
         cmd_output,
         cmd_spawn,
@@ -61,6 +82,18 @@ pub const CallTarget = union(enum) {
         file_write_text,
         file_close,
         process_wait,
+        tcp_listener_port,
+        tcp_listener_accept,
+        tcp_listener_close,
+        tcp_stream_read,
+        tcp_stream_write,
+        tcp_stream_close,
+        udp_port,
+        udp_send_to,
+        udp_recv_from,
+        udp_close,
+        audio_frames_processed,
+        audio_stop,
         map_insert,
         map_get,
         map_contains,
@@ -169,6 +202,10 @@ pub const Checker = struct {
     var_ranges: std.AutoHashMap(VarId, RangeBound),
     /// Tracks known current state index for local `machine` variables.
     machine_states: std.AutoHashMap(VarId, usize),
+    /// Depth of enclosing `unsafe { ... }` blocks (> 0 allows raw_ptr deref, ptr arithmetic, extern calls).
+    unsafe_depth: usize = 0,
+    /// Depth of enclosing `view { ... }` blocks (> 0 requires `key` on `for` loops).
+    view_depth: usize = 0,
 
     pub fn init(arena: std.mem.Allocator, diags: *Diagnostics, options: CheckerOptions) !Checker {
         return .{
@@ -217,10 +254,15 @@ pub const Checker = struct {
                             continue;
                         }
                         const id: StructId = @intCast(self.typed.registry.structs.items.len);
+                        const cli_attr = if (decl.attr_full) |af|
+                            if (std.mem.eql(u8, af.name, "cli")) af else null
+                        else
+                            null;
                         try self.typed.registry.structs.append(self.arena, .{
                             .id = id,
                             .module_id = mod.id,
                             .is_pub = decl.is_pub,
+                            .cli_attr = cli_attr,
                             .name = s.name,
                             .fields = &.{},
                             .span = s.span,
@@ -261,7 +303,7 @@ pub const Checker = struct {
                         });
                         try self.typed.registry.machine_by_name.put(m.name, id);
                     },
-                    .fn_decl, .comptime_assert => {},
+                    .fn_decl, .extern_block, .comptime_assert => {},
                 }
             }
         }
@@ -286,6 +328,7 @@ pub const Checker = struct {
                                 .name = f.name,
                                 .ty = ty,
                                 .default_expr = f.default_value,
+                                .arg_attr = f.attr,
                                 .span = f.span,
                             });
                         }
@@ -364,15 +407,46 @@ pub const Checker = struct {
                             try self.resolveTypeExpr(rt)
                         else
                             self.typed.registry.t_void;
+                        const is_export_c = (decl.attr != null and std.mem.eql(u8, decl.attr.?, "export_c"));
+                        const is_test = (decl.attr != null and std.mem.eql(u8, decl.attr.?, "test"));
                         try self.typed.registry.fns.put(f.name, .{
                             .module_id = mod.id,
                             .is_pub = decl.is_pub,
+                            .is_export_c = is_export_c,
+                            .is_test = is_test,
                             .name = f.name,
                             .params = try params.toOwnedSlice(self.arena),
                             .return_type = ret_ty,
                             .span = f.span,
                             .decl = f,
                         });
+                    },
+                    .extern_block => |*ex| {
+                        for (ex.fns) |ef| {
+                            var params: std.ArrayList(types_mod.FnParamDef) = .empty;
+                            for (ef.params) |p| {
+                                const ty = try self.resolveTypeExpr(p.type_expr);
+                                try params.append(self.arena, .{
+                                    .mode = p.mode,
+                                    .name = p.name,
+                                    .ty = ty,
+                                    .span = p.span,
+                                });
+                            }
+                            const ret_ty = if (ef.return_type) |rt|
+                                try self.resolveTypeExpr(rt)
+                            else
+                                self.typed.registry.t_void;
+                            try self.typed.registry.extern_fns.put(ef.name, .{
+                                .module_id = mod.id,
+                                .abi = ex.abi,
+                                .library = ex.library,
+                                .name = ef.name,
+                                .params = try params.toOwnedSlice(self.arena),
+                                .return_type = ret_ty,
+                                .span = ef.span,
+                            });
+                        }
                     },
                     .comptime_assert => |cond| {
                         try self.checkComptimeAssert(cond);
@@ -469,6 +543,14 @@ pub const Checker = struct {
         }
         if (std.mem.eql(u8, name, "Process")) {
             return self.typed.registry.t_process_running;
+        }
+        if (std.mem.eql(u8, name, "TcpListener")) return self.typed.registry.t_tcp_listener;
+        if (std.mem.eql(u8, name, "TcpStream")) return self.typed.registry.t_tcp_stream_connected;
+        if (std.mem.eql(u8, name, "UdpSocket")) return self.typed.registry.t_udp_socket;
+        if (std.mem.eql(u8, name, "AudioStream")) return self.typed.registry.t_audio_stream_running;
+        if (std.mem.eql(u8, name, "raw_ptr")) {
+            const elem = try self.expectTypeArg(te, 0, "raw_ptr<T>");
+            return try self.typed.registry.makeRawPtr(elem);
         }
 
         if (std.mem.eql(u8, name, "List")) {
@@ -700,6 +782,9 @@ pub const Checker = struct {
                 try self.checkBlock(&ws.body);
             },
             .for_stmt => |fs| {
+                if (self.view_depth > 0 and fs.key_expr == null) {
+                    self.diags.reportError(stmt.span, "dynamic 'for' loop inside 'view' block requires a 'key' expression (e.g. `for item in list key item.id`)", .{});
+                }
                 try self.checkForLoop(stmt, &fs);
             },
             .parallel_for => |fs| {
@@ -710,6 +795,25 @@ pub const Checker = struct {
             },
             .react_block => |*blk| {
                 try self.checkBlock(blk);
+            },
+            .unsafe_block => |*blk| {
+                self.unsafe_depth += 1;
+                defer self.unsafe_depth -= 1;
+                try self.checkBlock(blk);
+            },
+            .window_block => |*wb| {
+                _ = try self.checkExpr(wb.title, self.typed.registry.t_string);
+                _ = try self.checkExpr(wb.width, self.typed.registry.t_i64);
+                _ = try self.checkExpr(wb.height, self.typed.registry.t_i64);
+                try self.checkBlock(&wb.body);
+            },
+            .view_block => |*blk| {
+                self.view_depth += 1;
+                defer self.view_depth -= 1;
+                try self.checkBlock(blk);
+            },
+            .a11y_block => |*ab| {
+                try self.checkBlock(&ab.body);
             },
             .sync_stmt => {},
             .comptime_assert => |cond| {
@@ -794,6 +898,9 @@ pub const Checker = struct {
         const vinfo = try self.symbols.define(fs.binding, elem_ty, fs.is_inout, null, fs.is_inout, stmt.span);
         try self.typed.var_decls.put(stmt, vinfo);
         try self.typed.all_vars.put(vinfo.id, vinfo);
+        if (fs.key_expr) |ke| {
+            _ = try self.checkExpr(ke, null);
+        }
         for (fs.body.stmts) |s| {
             try self.checkStmt(s);
         }
@@ -1407,6 +1514,19 @@ pub const Checker = struct {
                         }
                         return self.typed.registry.t_bool;
                     },
+                    .deref => {
+                        if (self.unsafe_depth == 0) {
+                            self.diags.reportError(expr.span, "raw_ptr dereference is only allowed inside an 'unsafe' block", .{});
+                        }
+                        if (op_ty.* == .raw_ptr_t) return op_ty.raw_ptr_t;
+                        if (op_ty.* != .error_t) {
+                            self.diags.reportError(expr.span, "cannot dereference non-pointer type", .{});
+                        }
+                        return self.typed.registry.t_error;
+                    },
+                    .addr_of => {
+                        return try self.typed.registry.makeRawPtr(op_ty);
+                    },
                 }
             },
             .binary => |b| {
@@ -1414,6 +1534,12 @@ pub const Checker = struct {
                 const rt = try self.checkExpr(b.right, lt);
                 switch (b.op) {
                     .add => {
+                        if (lt.* == .raw_ptr_t and rt.isInt()) {
+                            if (self.unsafe_depth == 0) {
+                                self.diags.reportError(expr.span, "raw_ptr pointer arithmetic is only allowed inside an 'unsafe' block", .{});
+                            }
+                            return lt;
+                        }
                         if (lt.* == .string_t and rt.* == .string_t) return self.typed.registry.t_string;
                         if (!lt.isNumeric() and lt.* != .error_t) {
                             self.diags.reportError(expr.span, "'+' requires numeric or string operands", .{});
@@ -1544,6 +1670,104 @@ pub const Checker = struct {
                     return try self.checkUserFnCall(call_expr, fn_def, args);
                 }
 
+                if (self.typed.registry.extern_fns.get(name)) |ef| {
+                    if (self.unsafe_depth == 0) {
+                        self.diags.reportError(call_expr.span, "calling extern \"C\" function '{s}' requires an 'unsafe' block", .{name});
+                    }
+                    if (args.len != ef.params.len) {
+                        self.diags.reportError(call_expr.span, "extern fn '{s}' expects {d} argument(s), found {d}", .{ name, ef.params.len, args.len });
+                    } else {
+                        for (args, ef.params) |arg, param| {
+                            const aty = try self.checkExpr(arg.expr, param.ty);
+                            if (!Type.eql(param.ty, aty)) {
+                                self.diags.reportError(arg.span, "argument type mismatch in extern call '{s}'", .{name});
+                            }
+                        }
+                    }
+                    try self.typed.call_targets.put(call_expr, .{ .extern_fn = name });
+                    return ef.return_type;
+                }
+
+                // Built-in HTTP & UI widget functions
+                if (std.mem.eql(u8, name, "http_get")) {
+                    if (args.len == 1) _ = try self.checkExpr(args[0].expr, self.typed.registry.t_string);
+                    try self.typed.call_targets.put(call_expr, .builtin_http_get);
+                    return try self.typed.registry.makeResult(self.typed.registry.t_string, self.typed.registry.t_string);
+                }
+                if (std.mem.eql(u8, name, "http_post")) {
+                    if (args.len == 2) {
+                        _ = try self.checkExpr(args[0].expr, self.typed.registry.t_string);
+                        _ = try self.checkExpr(args[1].expr, self.typed.registry.t_string);
+                    }
+                    try self.typed.call_targets.put(call_expr, .builtin_http_post);
+                    return try self.typed.registry.makeResult(self.typed.registry.t_string, self.typed.registry.t_string);
+                }
+                if (std.mem.eql(u8, name, "panel")) {
+                    if (args.len == 1) _ = try self.checkExpr(args[0].expr, self.typed.registry.t_string);
+                    try self.typed.call_targets.put(call_expr, .builtin_ui_panel);
+                    return self.typed.registry.t_void;
+                }
+                if (std.mem.eql(u8, name, "end_panel")) {
+                    try self.typed.call_targets.put(call_expr, .builtin_ui_end_panel);
+                    return self.typed.registry.t_void;
+                }
+                if (std.mem.eql(u8, name, "label")) {
+                    if (args.len == 1) _ = try self.checkExpr(args[0].expr, self.typed.registry.t_string);
+                    try self.typed.call_targets.put(call_expr, .builtin_ui_label);
+                    return self.typed.registry.t_void;
+                }
+                if (std.mem.eql(u8, name, "button")) {
+                    if (args.len == 1) _ = try self.checkExpr(args[0].expr, self.typed.registry.t_string);
+                    try self.typed.call_targets.put(call_expr, .builtin_ui_button);
+                    return self.typed.registry.t_bool;
+                }
+                if (std.mem.eql(u8, name, "input")) {
+                    if (args.len == 2) {
+                        _ = try self.checkExpr(args[0].expr, self.typed.registry.t_string);
+                        _ = try self.checkExpr(args[1].expr, self.typed.registry.t_string);
+                    }
+                    try self.typed.call_targets.put(call_expr, .builtin_ui_input);
+                    return self.typed.registry.t_string;
+                }
+                if (std.mem.eql(u8, name, "slider")) {
+                    if (args.len == 4) {
+                        _ = try self.checkExpr(args[0].expr, self.typed.registry.t_string);
+                        _ = try self.checkExpr(args[1].expr, self.typed.registry.t_f64);
+                        _ = try self.checkExpr(args[2].expr, self.typed.registry.t_f64);
+                        _ = try self.checkExpr(args[3].expr, self.typed.registry.t_f64);
+                    }
+                    try self.typed.call_targets.put(call_expr, .builtin_ui_slider);
+                    return self.typed.registry.t_f64;
+                }
+                if (std.mem.eql(u8, name, "canvas")) {
+                    if (args.len == 2) {
+                        _ = try self.checkExpr(args[0].expr, self.typed.registry.t_f64);
+                        _ = try self.checkExpr(args[1].expr, self.typed.registry.t_f64);
+                    }
+                    try self.typed.call_targets.put(call_expr, .builtin_ui_canvas);
+                    return self.typed.registry.t_void;
+                }
+                if (std.mem.eql(u8, name, "a11y_node_count")) {
+                    try self.typed.call_targets.put(call_expr, .builtin_ui_a11y_count);
+                    return self.typed.registry.t_i64;
+                }
+                if (std.mem.eql(u8, name, "a11y_has_node")) {
+                    if (args.len == 2) {
+                        _ = try self.checkExpr(args[0].expr, self.typed.registry.t_string);
+                        _ = try self.checkExpr(args[1].expr, self.typed.registry.t_string);
+                    }
+                    try self.typed.call_targets.put(call_expr, .builtin_ui_a11y_has);
+                    return self.typed.registry.t_bool;
+                }
+                if (std.mem.eql(u8, name, "ui_layout_width")) {
+                    try self.typed.call_targets.put(call_expr, .builtin_ui_layout_width);
+                    return self.typed.registry.t_f64;
+                }
+                if (std.mem.eql(u8, name, "ui_layout_height")) {
+                    try self.typed.call_targets.put(call_expr, .builtin_ui_layout_height);
+                    return self.typed.registry.t_f64;
+                }
+
                 self.diags.reportError(callee.span, "undefined function '{s}'", .{name});
                 return self.typed.registry.t_error;
             } else if (segs.len == 2) {
@@ -1579,6 +1803,52 @@ pub const Checker = struct {
                         }
                         try self.typed.call_targets.put(call_expr, .builtin_file_open);
                         return try self.typed.registry.makeResult(self.typed.registry.t_file_open, self.typed.registry.t_string);
+                    }
+                }
+
+                // Networking constructors
+                if (std.mem.eql(u8, lhs, "TcpListener") and std.mem.eql(u8, rhs, "bind")) {
+                    if (args.len == 1) _ = try self.checkExpr(args[0].expr, self.typed.registry.t_string);
+                    try self.typed.call_targets.put(call_expr, .builtin_tcp_listener_bind);
+                    return try self.typed.registry.makeResult(self.typed.registry.t_tcp_listener, self.typed.registry.t_string);
+                }
+                if (std.mem.eql(u8, lhs, "TcpStream") and std.mem.eql(u8, rhs, "connect")) {
+                    if (args.len == 1) _ = try self.checkExpr(args[0].expr, self.typed.registry.t_string);
+                    try self.typed.call_targets.put(call_expr, .builtin_tcp_stream_connect);
+                    return try self.typed.registry.makeResult(self.typed.registry.t_tcp_stream_connected, self.typed.registry.t_string);
+                }
+                if (std.mem.eql(u8, lhs, "UdpSocket") and std.mem.eql(u8, rhs, "bind")) {
+                    if (args.len == 1) _ = try self.checkExpr(args[0].expr, self.typed.registry.t_string);
+                    try self.typed.call_targets.put(call_expr, .builtin_udp_socket_bind);
+                    return try self.typed.registry.makeResult(self.typed.registry.t_udp_socket, self.typed.registry.t_string);
+                }
+
+                // Audio constructors
+                if (std.mem.eql(u8, lhs, "AudioStream")) {
+                    if (std.mem.eql(u8, rhs, "start_headless")) {
+                        if (args.len == 1) _ = try self.checkExpr(args[0].expr, null);
+                        try self.typed.call_targets.put(call_expr, .builtin_audio_start_headless);
+                        return try self.typed.registry.makeResult(self.typed.registry.t_audio_stream_running, self.typed.registry.t_string);
+                    }
+                    if (std.mem.eql(u8, rhs, "start")) {
+                        if (args.len == 2) {
+                            _ = try self.checkExpr(args[0].expr, self.typed.registry.t_i64);
+                            _ = try self.checkExpr(args[1].expr, null);
+                        }
+                        try self.typed.call_targets.put(call_expr, .builtin_audio_start);
+                        return try self.typed.registry.makeResult(self.typed.registry.t_audio_stream_running, self.typed.registry.t_string);
+                    }
+                }
+
+                // @cli Struct::parse()
+                if (std.mem.eql(u8, rhs, "parse") and args.len == 0) {
+                    if (self.typed.registry.struct_by_name.get(lhs)) |sid| {
+                        const sdef = self.typed.registry.structs.items[sid];
+                        if (sdef.cli_attr == null) {
+                            self.diags.reportError(call_expr.span, "struct '{s}' must be annotated with @cli(...) to call ::parse()", .{lhs});
+                        }
+                        try self.typed.call_targets.put(call_expr, .{ .builtin_cli_parse = sid });
+                        return try self.typed.registry.makeStructType(sid);
                     }
                 }
 
@@ -1765,6 +2035,10 @@ pub const Checker = struct {
                     try self.typed.call_targets.put(call_expr, .{ .method = .string_trim });
                     return self.typed.registry.t_string;
                 }
+                if (std.mem.eql(u8, method, "as_cstr")) {
+                    try self.typed.call_targets.put(call_expr, .{ .method = .string_as_cstr });
+                    return try self.typed.registry.makeRawPtr(self.typed.registry.t_u8);
+                }
             },
             .cmd_t => {
                 if (std.mem.eql(u8, method, "pipe")) {
@@ -1801,6 +2075,65 @@ pub const Checker = struct {
                         try self.typed.call_targets.put(call_expr, .{ .method = .process_wait });
                         return try self.typed.registry.makeResult(self.typed.registry.t_i64, self.typed.registry.t_string);
                     }
+                } else if (ts.kind == .tcp_stream and ts.state == .connected) {
+                    if (std.mem.eql(u8, method, "read")) {
+                        try self.typed.call_targets.put(call_expr, .{ .method = .tcp_stream_read });
+                        return try self.typed.registry.makeResult(self.typed.registry.t_string, self.typed.registry.t_string);
+                    }
+                    if (std.mem.eql(u8, method, "write")) {
+                        if (args.len == 1) _ = try self.checkExpr(args[0].expr, self.typed.registry.t_string);
+                        try self.typed.call_targets.put(call_expr, .{ .method = .tcp_stream_write });
+                        return try self.typed.registry.makeResult(self.typed.registry.t_i64, self.typed.registry.t_string);
+                    }
+                    if (std.mem.eql(u8, method, "close")) {
+                        try self.typed.call_targets.put(call_expr, .{ .method = .tcp_stream_close });
+                        return self.typed.registry.t_void;
+                    }
+                } else if (ts.kind == .audio_stream and ts.state == .running) {
+                    if (std.mem.eql(u8, method, "frames_processed")) {
+                        try self.typed.call_targets.put(call_expr, .{ .method = .audio_frames_processed });
+                        return self.typed.registry.t_i64;
+                    }
+                    if (std.mem.eql(u8, method, "stop")) {
+                        try self.typed.call_targets.put(call_expr, .{ .method = .audio_stop });
+                        return self.typed.registry.t_void;
+                    }
+                }
+            },
+            .tcp_listener_t => {
+                if (std.mem.eql(u8, method, "port")) {
+                    try self.typed.call_targets.put(call_expr, .{ .method = .tcp_listener_port });
+                    return self.typed.registry.t_i64;
+                }
+                if (std.mem.eql(u8, method, "accept")) {
+                    try self.typed.call_targets.put(call_expr, .{ .method = .tcp_listener_accept });
+                    return try self.typed.registry.makeResult(self.typed.registry.t_tcp_stream_connected, self.typed.registry.t_string);
+                }
+                if (std.mem.eql(u8, method, "close")) {
+                    try self.typed.call_targets.put(call_expr, .{ .method = .tcp_listener_close });
+                    return self.typed.registry.t_void;
+                }
+            },
+            .udp_socket_t => {
+                if (std.mem.eql(u8, method, "port")) {
+                    try self.typed.call_targets.put(call_expr, .{ .method = .udp_port });
+                    return self.typed.registry.t_i64;
+                }
+                if (std.mem.eql(u8, method, "send_to")) {
+                    if (args.len == 2) {
+                        _ = try self.checkExpr(args[0].expr, self.typed.registry.t_string);
+                        _ = try self.checkExpr(args[1].expr, self.typed.registry.t_string);
+                    }
+                    try self.typed.call_targets.put(call_expr, .{ .method = .udp_send_to });
+                    return try self.typed.registry.makeResult(self.typed.registry.t_i64, self.typed.registry.t_string);
+                }
+                if (std.mem.eql(u8, method, "recv_from")) {
+                    try self.typed.call_targets.put(call_expr, .{ .method = .udp_recv_from });
+                    return try self.typed.registry.makeResult(self.typed.registry.t_string, self.typed.registry.t_string);
+                }
+                if (std.mem.eql(u8, method, "close")) {
+                    try self.typed.call_targets.put(call_expr, .{ .method = .udp_close });
+                    return self.typed.registry.t_void;
                 }
             },
             .map_t => |m| {

@@ -195,6 +195,23 @@ pub const MvsChecker = struct {
                 defer self.react_depth -= 1;
                 try self.checkBlock(blk);
             },
+            .view_block => |*blk| {
+                self.react_depth += 1;
+                defer self.react_depth -= 1;
+                try self.checkBlock(blk);
+            },
+            .unsafe_block => |*blk| {
+                try self.checkBlock(blk);
+            },
+            .window_block => |*wb| {
+                try self.checkExpr(wb.title, false);
+                try self.checkExpr(wb.width, false);
+                try self.checkExpr(wb.height, false);
+                try self.checkBlock(&wb.body);
+            },
+            .a11y_block => |*ab| {
+                try self.checkBlock(&ab.body);
+            },
             .sync_stmt, .comptime_assert => {},
             .match_stmt => |ms| {
                 try self.checkExpr(ms.scrutinee, false);
@@ -317,7 +334,12 @@ pub const MvsChecker = struct {
                     const st = self.states.get(vinfo.id) orelse .live;
                     if (st == .moved) {
                         if (vinfo.ty.* == .typestate_t) {
-                            const kind_str = if (vinfo.ty.typestate_t.kind == .file) "closed File" else "waited Process";
+                            const kind_str = switch (vinfo.ty.typestate_t.kind) {
+                                .file => "closed File",
+                                .process => "waited Process",
+                                .tcp_stream => "closed TcpStream",
+                                .audio_stream => "stopped AudioStream",
+                            };
                             self.diags.reportError(expr.span, "use of {s} '{s}' (typestate resource already consumed)", .{ kind_str, vinfo.name });
                         } else {
                             self.diags.reportError(expr.span, "use of moved value '{s}'", .{vinfo.name});
@@ -395,6 +417,8 @@ pub const MvsChecker = struct {
                         .cmd_spawn,
                         .file_close,
                         .process_wait,
+                        .tcp_stream_close,
+                        .audio_stop,
                         .map_insert,
                         .map_remove,
                         .set_insert,
@@ -466,7 +490,7 @@ pub const MvsChecker = struct {
                 if (callee.kind == .field_access) {
                     const recv = callee.kind.field_access.object;
                     const recv_move = switch (mk) {
-                        .cmd_pipe, .cmd_output, .cmd_spawn, .file_close, .process_wait => true,
+                        .cmd_pipe, .cmd_output, .cmd_spawn, .file_close, .process_wait, .tcp_stream_close, .audio_stop => true,
                         else => false,
                     };
                     try self.checkExpr(recv, recv_move);

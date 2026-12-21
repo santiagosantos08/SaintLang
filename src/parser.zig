@@ -74,12 +74,63 @@ pub const Parser = struct {
         };
     }
 
+    fn parseAttribute(self: *Parser) ParseError!ast.Attribute {
+        const at_tok = try self.expect(.at, "expected '@'");
+        const name_tok = try self.expect(.ident, "expected attribute name after '@'");
+        var args: std.ArrayList(ast.AttrArg) = .empty;
+        if (self.match(.lparen)) {
+            while (!self.isAtEnd() and self.peek().kind != .rparen) {
+                self.skipSemicolons();
+                if (self.peek().kind == .rparen) break;
+                const astart = self.peek().span;
+                const key_tok = try self.expect(.ident, "expected attribute argument name");
+                if (self.match(.colon)) {
+                    const vtok = self.peek();
+                    const val: ast.AttrArg.Value = switch (vtok.kind) {
+                        .string_lit => blk: {
+                            _ = self.advance();
+                            break :blk .{ .string_lit = try unescapeString(self.arena, vtok.lexeme) };
+                        },
+                        .char_lit => blk: {
+                            _ = self.advance();
+                            break :blk .{ .char_lit = parseCharLit(vtok.lexeme) };
+                        },
+                        .int_lit => blk: {
+                            _ = self.advance();
+                            break :blk .{ .int_lit = parseIntLit(vtok.lexeme) catch 0 };
+                        },
+                        .kw_true, .kw_false => blk: {
+                            _ = self.advance();
+                            break :blk .{ .bool_lit = vtok.kind == .kw_true };
+                        },
+                        else => {
+                            self.diags.reportError(vtok.span, "expected literal value in attribute argument", .{});
+                            return error.UnexpectedToken;
+                        },
+                    };
+                    try args.append(self.arena, .{ .name = key_tok.lexeme, .value = val, .span = Span.merge(astart, vtok.span) });
+                } else {
+                    try args.append(self.arena, .{ .name = null, .value = .{ .flag = key_tok.lexeme }, .span = key_tok.span });
+                }
+                if (!self.match(.comma)) break;
+            }
+            _ = try self.expect(.rparen, "expected ')' after attribute arguments");
+        }
+        return .{
+            .name = name_tok.lexeme,
+            .args = try args.toOwnedSlice(self.arena),
+            .span = Span.merge(at_tok.span, self.previous().span),
+        };
+    }
+
     fn parseTopDecl(self: *Parser) ParseError!ast.TopDecl {
         const start = self.peek().span;
         var attr: ?[]const u8 = null;
-        if (self.match(.at)) {
-            const attr_tok = try self.expect(.ident, "expected attribute name after '@'");
-            attr = attr_tok.lexeme;
+        var attr_full: ?ast.Attribute = null;
+        if (self.peek().kind == .at) {
+            const parsed_attr = try self.parseAttribute();
+            attr = parsed_attr.name;
+            attr_full = parsed_attr;
             self.skipSemicolons();
         }
         var is_pub = false;
@@ -96,19 +147,23 @@ pub const Parser = struct {
         return switch (tok.kind) {
             .kw_fn => blk: {
                 const f = try self.parseFnDecl();
-                break :blk .{ .is_pub = is_pub, .attr = attr, .kind = .{ .fn_decl = f }, .span = Span.merge(start, f.span) };
+                break :blk .{ .is_pub = is_pub, .attr = attr, .attr_full = attr_full, .kind = .{ .fn_decl = f }, .span = Span.merge(start, f.span) };
             },
             .kw_struct => blk: {
                 const s = try self.parseStructDecl();
-                break :blk .{ .is_pub = is_pub, .attr = attr, .kind = .{ .struct_decl = s }, .span = Span.merge(start, s.span) };
+                break :blk .{ .is_pub = is_pub, .attr = attr, .attr_full = attr_full, .kind = .{ .struct_decl = s }, .span = Span.merge(start, s.span) };
             },
             .kw_enum => blk: {
                 const e = try self.parseEnumDecl();
-                break :blk .{ .is_pub = is_pub, .attr = attr, .kind = .{ .enum_decl = e }, .span = Span.merge(start, e.span) };
+                break :blk .{ .is_pub = is_pub, .attr = attr, .attr_full = attr_full, .kind = .{ .enum_decl = e }, .span = Span.merge(start, e.span) };
             },
             .kw_machine => blk: {
                 const m = try self.parseMachineDecl();
-                break :blk .{ .is_pub = is_pub, .attr = attr, .kind = .{ .machine_decl = m }, .span = Span.merge(start, m.span) };
+                break :blk .{ .is_pub = is_pub, .attr = attr, .attr_full = attr_full, .kind = .{ .machine_decl = m }, .span = Span.merge(start, m.span) };
+            },
+            .kw_extern => blk: {
+                const ex = try self.parseExternBlock();
+                break :blk .{ .is_pub = is_pub, .attr = attr, .attr_full = attr_full, .kind = .{ .extern_block = ex }, .span = Span.merge(start, ex.span) };
             },
             .kw_comptime => blk: {
                 _ = self.advance();
@@ -116,12 +171,66 @@ pub const Parser = struct {
                 _ = try self.expect(.lparen, "expected '(' after 'comptime assert'");
                 const cond = try self.parseExpr(true);
                 const close = try self.expect(.rparen, "expected ')' after comptime assert condition");
-                break :blk .{ .is_pub = is_pub, .attr = attr, .kind = .{ .comptime_assert = cond }, .span = Span.merge(start, close.span) };
+                break :blk .{ .is_pub = is_pub, .attr = attr, .attr_full = attr_full, .kind = .{ .comptime_assert = cond }, .span = Span.merge(start, close.span) };
             },
             else => {
-                self.diags.reportError(tok.span, "expected top-level declaration ('fn', 'struct', 'enum', 'machine', 'comptime', or 'import'), found '{s}'", .{tok.lexeme});
+                self.diags.reportError(tok.span, "expected top-level declaration ('fn', 'struct', 'enum', 'machine', 'extern', 'comptime', or 'import'), found '{s}'", .{tok.lexeme});
                 return error.UnexpectedToken;
             },
+        };
+    }
+
+    fn parseExternBlock(self: *Parser) ParseError!ast.ExternBlock {
+        const kw = try self.expect(.kw_extern, "expected 'extern'");
+        const abi_tok = try self.expect(.string_lit, "expected ABI string literal (e.g. \"C\") after 'extern'");
+        const abi = try unescapeString(self.arena, abi_tok.lexeme);
+
+        var library: ?[]const u8 = null;
+        if (self.peek().kind == .ident and std.mem.eql(u8, self.peek().lexeme, "library")) {
+            _ = self.advance();
+            _ = try self.expect(.lparen, "expected '(' after 'library'");
+            const lib_tok = try self.expect(.string_lit, "expected library name string literal");
+            library = try unescapeString(self.arena, lib_tok.lexeme);
+            _ = try self.expect(.rparen, "expected ')' after library name");
+        }
+
+        _ = try self.expect(.lbrace, "expected '{' to open extern block");
+        var fns: std.ArrayList(ast.ExternFnDecl) = .empty;
+        while (!self.isAtEnd() and self.peek().kind != .rbrace) {
+            self.skipSemicolons();
+            if (self.peek().kind == .rbrace) break;
+            const fn_kw = try self.expect(.kw_fn, "expected 'fn' inside extern block");
+            const name_tok = try self.expect(.ident, "expected extern function name");
+            _ = try self.expect(.lparen, "expected '(' after extern function name");
+            var params: std.ArrayList(ast.Param) = .empty;
+            if (self.peek().kind != .rparen) {
+                while (true) {
+                    self.skipSemicolons();
+                    if (self.peek().kind == .rparen) break;
+                    const p = try self.parseParam();
+                    try params.append(self.arena, p);
+                    if (!self.match(.comma)) break;
+                }
+            }
+            _ = try self.expect(.rparen, "expected ')' after extern function params");
+            var ret_ty: ?*ast.TypeExpr = null;
+            if (self.match(.arrow)) {
+                ret_ty = try self.parseTypeExpr();
+            }
+            try fns.append(self.arena, .{
+                .name = name_tok.lexeme,
+                .params = try params.toOwnedSlice(self.arena),
+                .return_type = ret_ty,
+                .span = Span.merge(fn_kw.span, self.previous().span),
+            });
+            self.skipSemicolons();
+        }
+        const close = try self.expect(.rbrace, "expected '}' to close extern block");
+        return .{
+            .abi = abi,
+            .library = library,
+            .fns = try fns.toOwnedSlice(self.arena),
+            .span = Span.merge(kw.span, close.span),
         };
     }
 
@@ -150,6 +259,12 @@ pub const Parser = struct {
     }
 
     fn parseFieldDecl(self: *Parser) ParseError!ast.FieldDecl {
+        const start = self.peek().span;
+        var attr: ?ast.Attribute = null;
+        if (self.peek().kind == .at) {
+            attr = try self.parseAttribute();
+            self.skipSemicolons();
+        }
         const name_tok = try self.expect(.ident, "expected field name");
         _ = try self.expect(.colon, "expected ':' after field name");
         const ty = try self.parseTypeExpr();
@@ -158,10 +273,11 @@ pub const Parser = struct {
             default_val = try self.parseExpr(true);
         }
         return .{
+            .attr = attr,
             .name = name_tok.lexeme,
             .type_expr = ty,
             .default_value = default_val,
-            .span = Span.merge(name_tok.span, self.previous().span),
+            .span = Span.merge(start, self.previous().span),
         };
     }
 
@@ -450,10 +566,25 @@ pub const Parser = struct {
 
     fn parseStmt(self: *Parser) ParseError!*ast.Stmt {
         var attr: ?[]const u8 = null;
-        if (self.match(.at)) {
-            const attr_tok = try self.expect(.ident, "expected attribute name after '@'");
-            attr = attr_tok.lexeme;
+        var attr_full: ?ast.Attribute = null;
+        if (self.peek().kind == .at) {
+            const parsed_attr = try self.parseAttribute();
+            attr = parsed_attr.name;
+            attr_full = parsed_attr;
             self.skipSemicolons();
+
+            // `@a11y(role: "...", label: "...") { ... }` standalone block
+            if (std.mem.eql(u8, parsed_attr.name, "a11y") and self.peek().kind == .lbrace) {
+                const body = try self.parseBlock();
+                const stmt = try self.arena.create(ast.Stmt);
+                stmt.* = .{
+                    .kind = .{ .a11y_block = .{ .attr = parsed_attr, .body = body } },
+                    .attr = parsed_attr.name,
+                    .attr_full = parsed_attr,
+                    .span = Span.merge(parsed_attr.span, body.span),
+                };
+                return stmt;
+            }
         }
 
         const tok = self.peek();
@@ -475,11 +606,55 @@ pub const Parser = struct {
             .kw_sync => try self.parseSyncStmt(.non_blocking),
             .kw_sync_wait => try self.parseSyncStmt(.blocking),
             .kw_react => try self.parseReactStmt(),
+            .kw_unsafe => try self.parseUnsafeStmt(),
+            .kw_window => try self.parseWindowStmt(),
+            .kw_view => try self.parseViewStmt(),
             else => try self.parseExprOrAssignStmt(),
         };
         if (attr != null) {
             stmt.attr = attr;
+            stmt.attr_full = attr_full;
         }
+        return stmt;
+    }
+
+    fn parseUnsafeStmt(self: *Parser) ParseError!*ast.Stmt {
+        const kw = try self.expect(.kw_unsafe, "expected 'unsafe'");
+        const block = try self.parseBlock();
+        const stmt = try self.arena.create(ast.Stmt);
+        stmt.* = .{
+            .kind = .{ .unsafe_block = block },
+            .span = Span.merge(kw.span, block.span),
+        };
+        return stmt;
+    }
+
+    fn parseWindowStmt(self: *Parser) ParseError!*ast.Stmt {
+        const kw = try self.expect(.kw_window, "expected 'window'");
+        _ = try self.expect(.lparen, "expected '(' after 'window'");
+        const title = try self.parseExpr(true);
+        _ = try self.expect(.comma, "expected ',' after window title");
+        const w = try self.parseExpr(true);
+        _ = try self.expect(.comma, "expected ',' after window width");
+        const h = try self.parseExpr(true);
+        _ = try self.expect(.rparen, "expected ')' after window dimensions");
+        const body = try self.parseBlock();
+        const stmt = try self.arena.create(ast.Stmt);
+        stmt.* = .{
+            .kind = .{ .window_block = .{ .title = title, .width = w, .height = h, .body = body } },
+            .span = Span.merge(kw.span, body.span),
+        };
+        return stmt;
+    }
+
+    fn parseViewStmt(self: *Parser) ParseError!*ast.Stmt {
+        const kw = try self.expect(.kw_view, "expected 'view'");
+        const block = try self.parseBlock();
+        const stmt = try self.arena.create(ast.Stmt);
+        stmt.* = .{
+            .kind = .{ .view_block = block },
+            .span = Span.merge(kw.span, block.span),
+        };
         return stmt;
     }
 
@@ -634,6 +809,10 @@ pub const Parser = struct {
         const binding_tok = try self.expect(.ident, "expected loop variable name");
         _ = try self.expect(.kw_in, "expected 'in' in for loop");
         const iterable = try self.parseExpr(false);
+        var key_expr: ?*ast.Expr = null;
+        if (self.match(.kw_key)) {
+            key_expr = try self.parseExpr(false);
+        }
         const body = try self.parseBlock();
         const stmt = try self.arena.create(ast.Stmt);
         stmt.* = .{
@@ -641,6 +820,7 @@ pub const Parser = struct {
                 .is_inout = is_inout,
                 .binding = binding_tok.lexeme,
                 .iterable = iterable,
+                .key_expr = key_expr,
                 .body = body,
             } },
             .span = Span.merge(kw.span, body.span),
@@ -870,13 +1050,20 @@ pub const Parser = struct {
 
     fn parseUnary(self: *Parser, allow_struct_init: bool) ParseError!*ast.Expr {
         const tok = self.peek();
-        if (tok.kind == .minus or tok.kind == .bang) {
+        if (tok.kind == .minus or tok.kind == .bang or tok.kind == .star or tok.kind == .amp) {
             _ = self.advance();
             const operand = try self.parseUnary(allow_struct_init);
             const node = try self.arena.create(ast.Expr);
+            const op: ast.UnaryOp = switch (tok.kind) {
+                .minus => .neg,
+                .bang => .not,
+                .star => .deref,
+                .amp => .addr_of,
+                else => unreachable,
+            };
             node.* = .{
                 .kind = .{ .unary = .{
-                    .op = if (tok.kind == .minus) .neg else .not,
+                    .op = op,
                     .operand = operand,
                 } },
                 .span = Span.merge(tok.span, operand.span),

@@ -85,6 +85,13 @@ pub const ReactivityAnalyzer = struct {
                     self.graph.has_react = true;
                     try self.analyzeReactBlock(stmt, blk, dep_lists);
                 },
+                .view_block => |*blk| {
+                    self.graph.has_react = true;
+                    try self.analyzeReactBlock(stmt, blk, dep_lists);
+                },
+                .window_block => |*wb| try self.walkBlock(&wb.body, dep_lists),
+                .unsafe_block => |*blk| try self.walkBlock(blk, dep_lists),
+                .a11y_block => |*ab| try self.walkBlock(&ab.body, dep_lists),
                 .if_stmt => |ifs| {
                     try self.walkBlock(&ifs.then_block, dep_lists);
                     if (ifs.else_branch) |eb| {
@@ -204,6 +211,12 @@ pub const ReactivityAnalyzer = struct {
                 if (as.op != .assign) {
                     try self.collectExprReads(as.target, locals, deps);
                 }
+            },
+            .a11y_block => |*ab| {
+                for (ab.body.stmts) |s| try self.collectStmtReads(s, locals, deps);
+            },
+            .unsafe_block => |*blk| {
+                for (blk.stmts) |s| try self.collectStmtReads(s, locals, deps);
             },
             .expr_stmt => |e| try self.collectExprReads(e, locals, deps),
             else => {},

@@ -1,42 +1,46 @@
 # SaintLang (`saint`)
 
-Bootstrap compiler for **SaintLang** (`.st`), implemented in Zig (`0.16.0`) — **Milestone 2 (M2) Complete**.
+Bootstrap compiler for **SaintLang** (`.st`), implemented in Zig (`0.16.0`) — **Milestones 1, 2 & 3 Complete**.
 
-SaintLang is a systems & application language built around **Mutable Value Semantics (MVS)**, compile-time memory safety (no GC, no refcounting, no lifetime annotations), static lock inference, deterministic `sync` reactivity, and native compilation via Zig.
+SaintLang is a systems, CLI, desktop, and game programming language built around **Mutable Value Semantics (MVS)**, compile-time memory safety (no GC, no refcounting, no lifetime annotations), static lock inference, deterministic `sync` reactivity, zero-bloat whole-program DCE, and native compilation via Zig.
 
-## Features Implemented (Milestones 1 & 2)
+## Features Implemented (Milestones 1–3)
 
-- **Multi-Phase Modular Compiler Pipeline**:
+- **Clean Multi-Phase Compiler Architecture** (M4 self-hosting ready):
   `ModuleLoader (Lexer + Parser + Import/Cycle check) -> Type & Contract Checker -> MVS & Scratch Escape Checker -> Concurrency Analyzer -> Reactivity Analyzer -> Reachability DCE -> Zig Codegen -> zig build-exe`
-- **Multi-File Modules & Reachability DCE** ([src/modules.zig](src/modules.zig), [src/dce.zig](src/dce.zig)):
-  - 1 `.st` file = 1 module (`import foo`, `import foo::bar`, `std::` namespace) with circular import detection and `pub` cross-module visibility enforcement.
-  - Whole-program reachability DCE from `main()` strips unused functions, structs, enums, machines, and unused runtime subsystems (`bg` runtime, scratch arena).
+- **Multi-File Modules & Zero-Bloat Reachability DCE** ([src/modules.zig](src/modules.zig), [src/dce.zig](src/dce.zig)):
+  - 1 `.st` file = 1 module with `pub` cross-module visibility and circular import detection.
+  - Whole-program reachability DCE from `main()` strips unused functions, types, C libraries, and runtime subsystems — a pure CLI binary links **zero** UI, SDL3, audio, or networking code.
 - **Contracts, State Machines & Typestate** ([src/checker.zig](src/checker.zig), [src/mvs.zig](src/mvs.zig)):
-  - Range-bounded integers `int<min..max>` verified statically (or with `@runtime_check`), function `requires(cond)`, and `comptime assert(cond)`.
-  - `machine` blocks with compile-time transition graph verification and exhaustive `match`.
-  - Typestate resources (`File<Open>`, `Process<Running>`) where consuming methods (`f.close()`, `proc.wait()`) invalidate the variable at compile time.
-- **Standard Library Data Structures** ([src/runtime/saint_rt.zig](src/runtime/saint_rt.zig)):
-  - `List<T>`, `Map<K, V>`, `Set<T>`.
-  - 64-bit generational handle-based structures (`(index: u32, gen: u32)`, stale handles return `None`): `SlotMap<T>`, `Graph<N, E>`, `Tree<T>`, `LinkedList<T>`.
-  - Concurrency primitives: lock-free `RingBuffer<T, N>`, MPMC `Channel<T>`, `Atomic<T>`.
-- **Structured Parallelism & Static Lock Inference** ([src/concurrency.zig](src/concurrency.zig)):
-  - `parallel { ... }` and `parallel for inout item in list { ... }` with guaranteed thread join before scope exit.
-  - Automatic lock inference: read-only/disjoint -> no lock; shared mutated primitives -> `Atomic<T>`; shared mutated structs -> `RwLock` / `Mutex` acquired in deterministic ascending global `lock_id` order.
-  - `-Wauto-lock` CLI flag and `@warn_lock` attribute.
-- **Background Tasks (`bg`), `sync`/`sync_wait`, Static Reactivity & Frame Scratch Arena** ([src/reactivity.zig](src/reactivity.zig), [src/runtime/saint_rt.zig](src/runtime/saint_rt.zig)):
-  - `bg <expr>` dispatches work to background threads; `sync` (non-blocking) and `sync_wait` (0%-CPU futex sleep) commit completed results and reset the per-thread O(1) bump-pointer Frame Scratch Arena.
-  - `react { ... }` static dependency graph (decoupled from any UI backend for M3 `view { ... }`) only re-executes dirty reactive units when their specific bound variables change.
-  - Compile-time scratch escape checking in `mvs.zig` requires `.to_owned()` before storing scratch-allocated values into outer persistent variables.
+  - `int<min..max>` static range verification + `@runtime_check`, `requires(cond)`, `comptime assert(cond)`.
+  - `machine` blocks with compile-time transition validation and exhaustive `match`.
+  - Typestate resources (`File<Open>`, `Process<Running>`, `TcpStream<Connected>`, `AudioStream<Running>`) rejecting use-after-close/wait/stop at compile time.
+- **FFI (`extern "C"`), `raw_ptr<T>`, `unsafe`, and `@export_c`**:
+  - `extern "C" library("name") { fn ... }` with DCE-gated `-l<name>` linking.
+  - `raw_ptr<T>` dereferencing (`*p`), pointer arithmetic, and extern calls restricted to `unsafe { ... }` blocks.
+  - `@export_c` emits C-ABI `export fn ... callconv(.c)` callbacks.
+- **Compile-Time CLI Parsing (`@cli` / `@arg`)**:
+  - Generates zero-overhead `Struct::parse()` with short/long flags, positional arguments, defaults, `--help`, and `--version`.
+- **Standard Library Containers, Networking & Audio**:
+  - `List`, `Map`, `Set`, 64-bit generational handle `SlotMap`, `Graph`, `Tree`, `LinkedList`, lock-free `RingBuffer<T, N>`, MPMC `Channel<T>`, `Atomic<T>` ([src/runtime/saint_rt.zig](src/runtime/saint_rt.zig)).
+  - DCE-gated networking (`TcpListener`, `TcpStream<Connected>`, `UdpSocket`, `http_get`, `http_post`) ([src/runtime/saint_net.zig](src/runtime/saint_net.zig)).
+  - DCE-gated low-latency `AudioStream<Running>` fed exclusively via lock-free `RingBuffer<f32, N>` with headless/null fallback ([src/runtime/saint_audio.zig](src/runtime/saint_audio.zig)).
+- **Structured Parallelism, `bg`/`sync`/`react`, Reactive `view` UI & Accessibility**:
+  - `parallel { ... }` & `parallel for inout` with static lock inference, deterministic ascending global `lock_id` acquisition, and `-Wauto-lock` / `@warn_lock` ([src/concurrency.zig](src/concurrency.zig)).
+  - `bg <expr>`, `sync`, `sync_wait` (0%-CPU futex sleep), Frame Scratch Arena (O(1) reset at `sync` + escape check), and UI-agnostic static dependency graph ([src/reactivity.zig](src/reactivity.zig)).
+  - `window(...)` & `view { ... }` with required `key` on dynamic loops, `@a11y(role, label)`, 2-pass layout engine (measure -> draw), built-in Accessibility Tree with C-ABI bridge hook, and headless CI renderer ([src/runtime/saint_ui.zig](src/runtime/saint_ui.zig)).
+- **Package Manager (`pkg.toml`, `pkg.lock`)** ([src/pkg.zig](src/pkg.zig)):
+  - `saint new <name> [--cli | --app | --lib]`, `saint add <name> --path <dir> | --git <url>`, `saint test` (parallel `@test` runner), and zero-arg `saint build` / `saint run`.
 
 ## Building & Running Tests
 
 Requires Zig `0.16.0`.
 
 ```bash
-# Build compiler & run all unit tests
+# Build compiler & run all unit tests (including DCE & pkg.toml tests)
 zig build && zig build test
 
-# Run M1 + M2 positive tests (all verified with 0 leaks under DebugAllocator)
+# Run M1–M3 acceptance tests (0 leaks verified under DebugAllocator)
 ./zig-out/bin/saint run tests/hello.st
 ./zig-out/bin/saint run tests/cli_file_cmd.st
 ./zig-out/bin/saint run tests/match_exhaustive.st
@@ -46,13 +50,10 @@ zig build && zig build test
 ./zig-out/bin/saint run tests/containers.st
 ./zig-out/bin/saint run tests/parallel_sum.st -Wauto-lock
 ./zig-out/bin/saint run tests/bg_sync_react.st
-
-# Negative compile-time safety tests (all expected to fail compilation)
-./zig-out/bin/saint check tests/match_non_exhaustive_fail.st
-./zig-out/bin/saint check tests/mvs_fail_double_inout.st
-./zig-out/bin/saint check tests/mvs_fail_use_after_move.st
-./zig-out/bin/saint check tests/modules_private_fail.st
-./zig-out/bin/saint check tests/machine_invalid_fail.st
-./zig-out/bin/saint check tests/typestate_fail_use_after_close.st
-./zig-out/bin/saint check tests/contracts_fail.st
+./zig-out/bin/saint run tests/ffi_c.st
+./zig-out/bin/saint run tests/cli_args.st -- -o report.txt --count 7 data.csv
+./zig-out/bin/saint run tests/net_tcp_loopback.st
+./zig-out/bin/saint run tests/audio_ringbuffer.st
+SAINT_HEADLESS=1 ./zig-out/bin/saint run tests/ui_view_headless.st --headless
+./zig-out/bin/saint test tests/pkg_and_test.st
 ```

@@ -2,14 +2,31 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub var rt_io: std.Io = undefined;
+pub var rt_args: []const [:0]const u8 = &.{};
+var rt_args_owned: ?[]const [:0]const u8 = null;
+var rt_args_arena: ?std.heap.ArenaAllocator = null;
 var debug_alloc: std.heap.DebugAllocator(.{}) = .init;
 
 pub fn initRuntime(io: std.Io) void {
     rt_io = io;
 }
 
+pub fn initRuntimeWithArgs(init: std.process.Init) void {
+    rt_io = init.io;
+    rt_args_arena = std.heap.ArenaAllocator.init(allocator());
+    const a = rt_args_arena.?.allocator();
+    rt_args = init.minimal.args.toSlice(a) catch &.{};
+    rt_args_owned = rt_args;
+}
+
 pub fn deinitRuntime() void {
     deinitScratchArena();
+    if (rt_args_arena) |*ar| {
+        ar.deinit();
+        rt_args_arena = null;
+        rt_args = &.{};
+        rt_args_owned = null;
+    }
     if (builtin.mode == .Debug) {
         if (debug_alloc.deinit() == .leak) {
             @panic("SaintLang runtime detected a memory leak!");
@@ -165,6 +182,10 @@ pub const SaintString = struct {
 
     pub fn eql(a: SaintString, b: SaintString) bool {
         return std.mem.eql(u8, a.data, b.data);
+    }
+
+    pub fn as_cstr(self: SaintString) [*c]u8 {
+        return @ptrCast(@constCast(self.data.ptr));
     }
 };
 

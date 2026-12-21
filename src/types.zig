@@ -46,6 +46,8 @@ pub const FloatKind = enum {
 pub const ResourceKind = enum {
     file,
     process,
+    tcp_stream,
+    audio_stream,
 };
 
 pub const ResourceState = enum {
@@ -53,6 +55,8 @@ pub const ResourceState = enum {
     closed,
     running,
     exited,
+    connected,
+    stopped,
 };
 
 pub const HandleKind = enum {
@@ -113,6 +117,9 @@ pub const Type = union(enum) {
     },
     channel_t: *const Type,
     atomic_t: *const Type,
+    raw_ptr_t: *const Type,
+    tcp_listener_t,
+    udp_socket_t,
     file_t,
     cmd_t,
     cmd_output_t,
@@ -120,7 +127,7 @@ pub const Type = union(enum) {
 
     pub fn isPrimitive(self: Type) bool {
         return switch (self) {
-            .void_t, .never_t, .bool_t, .char_t, .int_t, .range_int_t, .float_t, .handle_t => true,
+            .void_t, .never_t, .bool_t, .char_t, .int_t, .range_int_t, .float_t, .handle_t, .raw_ptr_t => true,
             else => false,
         };
     }
@@ -169,6 +176,8 @@ pub const Type = union(enum) {
             .ring_buffer_t => |rb| eql(rb.elem, b.ring_buffer_t.elem) and rb.cap == b.ring_buffer_t.cap,
             .channel_t => |c| eql(c, b.channel_t),
             .atomic_t => |at| eql(at, b.atomic_t),
+            .raw_ptr_t => |p| eql(p, b.raw_ptr_t),
+            .tcp_listener_t, .udp_socket_t => true,
         };
     }
 };
@@ -177,6 +186,7 @@ pub const StructFieldDef = struct {
     name: []const u8,
     ty: *const Type,
     default_expr: ?*ast.Expr,
+    arg_attr: ?ast.Attribute = null,
     span: Span,
 };
 
@@ -184,6 +194,7 @@ pub const StructDef = struct {
     id: StructId,
     module_id: ModuleId = 0,
     is_pub: bool = true,
+    cli_attr: ?ast.Attribute = null,
     name: []const u8,
     fields: []const StructFieldDef,
     span: Span,
@@ -247,11 +258,23 @@ pub const FnParamDef = struct {
 pub const FnDef = struct {
     module_id: ModuleId = 0,
     is_pub: bool = true,
+    is_export_c: bool = false,
+    is_test: bool = false,
     name: []const u8,
     params: []const FnParamDef,
     return_type: *const Type,
     span: Span,
     decl: *const ast.FnDecl,
+};
+
+pub const ExternFnDef = struct {
+    module_id: ModuleId = 0,
+    abi: []const u8,
+    library: ?[]const u8,
+    name: []const u8,
+    params: []const FnParamDef,
+    return_type: *const Type,
+    span: Span,
 };
 
 pub const TypeRegistry = struct {
@@ -263,6 +286,7 @@ pub const TypeRegistry = struct {
     machines: std.ArrayList(MachineDef) = .empty,
     machine_by_name: std.StringHashMap(MachineId),
     fns: std.StringHashMap(FnDef),
+    extern_fns: std.StringHashMap(ExternFnDef),
 
     // Cached singleton primitive types
     t_void: *const Type,
@@ -283,6 +307,10 @@ pub const TypeRegistry = struct {
     t_file: *const Type,
     t_file_open: *const Type,
     t_process_running: *const Type,
+    t_tcp_listener: *const Type,
+    t_tcp_stream_connected: *const Type,
+    t_udp_socket: *const Type,
+    t_audio_stream_running: *const Type,
     t_cmd: *const Type,
     t_cmd_output: *const Type,
     t_handle_slot: *const Type,
@@ -299,6 +327,7 @@ pub const TypeRegistry = struct {
             .enum_by_name = std.StringHashMap(EnumId).init(arena),
             .machine_by_name = std.StringHashMap(MachineId).init(arena),
             .fns = std.StringHashMap(FnDef).init(arena),
+            .extern_fns = std.StringHashMap(ExternFnDef).init(arena),
             .t_void = try allocType(arena, .void_t),
             .t_never = try allocType(arena, .never_t),
             .t_bool = try allocType(arena, .bool_t),
@@ -317,6 +346,10 @@ pub const TypeRegistry = struct {
             .t_file = try allocType(arena, .file_t),
             .t_file_open = try allocType(arena, .{ .typestate_t = .{ .kind = .file, .state = .open } }),
             .t_process_running = try allocType(arena, .{ .typestate_t = .{ .kind = .process, .state = .running } }),
+            .t_tcp_listener = try allocType(arena, .tcp_listener_t),
+            .t_tcp_stream_connected = try allocType(arena, .{ .typestate_t = .{ .kind = .tcp_stream, .state = .connected } }),
+            .t_udp_socket = try allocType(arena, .udp_socket_t),
+            .t_audio_stream_running = try allocType(arena, .{ .typestate_t = .{ .kind = .audio_stream, .state = .running } }),
             .t_cmd = try allocType(arena, .cmd_t),
             .t_cmd_output = try allocType(arena, .cmd_output_t),
             .t_handle_slot = try allocType(arena, .{ .handle_t = .slot }),
@@ -398,6 +431,10 @@ pub const TypeRegistry = struct {
         return allocType(self.arena, .{ .atomic_t = elem });
     }
 
+    pub fn makeRawPtr(self: *TypeRegistry, elem: *const Type) !*const Type {
+        return allocType(self.arena, .{ .raw_ptr_t = elem });
+    }
+
     /// Returns true if a type owns heap memory / OS resources and therefore moves by default.
     pub fn isHeapBacked(self: *const TypeRegistry, ty: *const Type) bool {
         return switch (ty.*) {
@@ -414,6 +451,8 @@ pub const TypeRegistry = struct {
             .tree_t,
             .linked_list_t,
             .channel_t,
+            .tcp_listener_t,
+            .udp_socket_t,
             => true,
             .option_t => |inner| self.isHeapBacked(inner),
             .result_t => |r| self.isHeapBacked(r.ok) or self.isHeapBacked(r.err),
@@ -506,7 +545,12 @@ pub const TypeRegistry = struct {
             .typestate_t => |ts| switch (ts.kind) {
                 .file => if (ts.state == .open) "File<Open>" else "File<Closed>",
                 .process => if (ts.state == .running) "Process<Running>" else "Process<Exited>",
+                .tcp_stream => if (ts.state == .connected) "TcpStream<Connected>" else "TcpStream<Closed>",
+                .audio_stream => if (ts.state == .running) "AudioStream<Running>" else "AudioStream<Stopped>",
             },
+            .tcp_listener_t => "TcpListener",
+            .udp_socket_t => "UdpSocket",
+            .raw_ptr_t => |p| std.fmt.allocPrint(allocator, "raw_ptr<{s}>", .{try self.formatType(p, allocator)}),
             .handle_t => |h| switch (h) {
                 .slot => "Handle",
                 .node => "NodeId",

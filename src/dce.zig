@@ -14,16 +14,23 @@ const TypedProgram = checker_mod.TypedProgram;
 /// Codegen uses this to omit unreachable functions, types, and unused runtime subsystems.
 pub const Reachability = struct {
     fns: std.StringHashMap(void),
+    extern_fns: std.StringHashMap(void),
+    linked_c_libs: std.StringHashMap(void),
     structs: std.AutoHashMap(StructId, void),
     enums: std.AutoHashMap(EnumId, void),
     machines: std.AutoHashMap(MachineId, void),
     uses_scratch_arena: bool = false,
     uses_bg_runtime: bool = false,
     uses_parallel: bool = false,
+    uses_net: bool = false,
+    uses_audio: bool = false,
+    uses_ui: bool = false,
 
     pub fn init(arena: std.mem.Allocator) Reachability {
         return .{
             .fns = std.StringHashMap(void).init(arena),
+            .extern_fns = std.StringHashMap(void).init(arena),
+            .linked_c_libs = std.StringHashMap(void).init(arena),
             .structs = std.AutoHashMap(StructId, void).init(arena),
             .enums = std.AutoHashMap(EnumId, void).init(arena),
             .machines = std.AutoHashMap(MachineId, void).init(arena),
@@ -32,6 +39,10 @@ pub const Reachability = struct {
 
     pub fn isFnReachable(self: *const Reachability, name: []const u8) bool {
         return self.fns.contains(name);
+    }
+
+    pub fn isExternReachable(self: *const Reachability, name: []const u8) bool {
+        return self.extern_fns.contains(name);
     }
 
     pub fn isStructReachable(self: *const Reachability, id: StructId) bool {
@@ -65,6 +76,13 @@ pub const DcePass = struct {
         _ = loaded;
         if (self.typed.registry.fns.contains("main")) {
             try self.markFn("main");
+        }
+        // Keep @export_c functions as roots (C ABI callbacks / entry points).
+        var fit = self.typed.registry.fns.iterator();
+        while (fit.next()) |entry| {
+            if (entry.value_ptr.is_export_c) {
+                try self.markFn(entry.key_ptr.*);
+            }
         }
 
         while (self.worklist.items.len > 0) {
@@ -131,6 +149,14 @@ pub const DcePass = struct {
             .ring_buffer_t => |rb| try self.markType(rb.elem),
             .channel_t => |c| try self.markType(c),
             .atomic_t => |at| try self.markType(at),
+            .tcp_listener_t, .udp_socket_t => {
+                self.reach.uses_net = true;
+            },
+            .typestate_t => |ts| {
+                if (ts.kind == .tcp_stream) self.reach.uses_net = true;
+                if (ts.kind == .audio_stream) self.reach.uses_audio = true;
+            },
+            .raw_ptr_t => |p| try self.markType(p),
             else => {},
         }
     }
@@ -181,6 +207,23 @@ pub const DcePass = struct {
                 self.reach.uses_scratch_arena = true;
                 try self.visitBlock(blk);
             },
+            .view_block => |*blk| {
+                self.reach.uses_ui = true;
+                self.reach.uses_scratch_arena = true;
+                try self.visitBlock(blk);
+            },
+            .window_block => |*wb| {
+                self.reach.uses_ui = true;
+                try self.visitExpr(wb.title);
+                try self.visitExpr(wb.width);
+                try self.visitExpr(wb.height);
+                try self.visitBlock(&wb.body);
+            },
+            .unsafe_block => |*blk| try self.visitBlock(blk),
+            .a11y_block => |*ab| {
+                self.reach.uses_ui = true;
+                try self.visitBlock(&ab.body);
+            },
             .sync_stmt => {
                 self.reach.uses_bg_runtime = true;
             },
@@ -228,8 +271,36 @@ pub const DcePass = struct {
             },
             .call => |c| {
                 if (self.typed.call_targets.get(expr)) |ct| {
-                    if (ct == .user_fn) {
-                        try self.markFn(ct.user_fn);
+                    switch (ct) {
+                        .user_fn => |fname| try self.markFn(fname),
+                        .extern_fn => |ename| {
+                            try self.reach.extern_fns.put(ename, {});
+                            if (self.typed.registry.extern_fns.get(ename)) |ef| {
+                                if (ef.library) |lib| {
+                                    try self.reach.linked_c_libs.put(lib, {});
+                                }
+                            }
+                        },
+                        .builtin_tcp_listener_bind,
+                        .builtin_tcp_stream_connect,
+                        .builtin_udp_socket_bind,
+                        .builtin_http_get,
+                        .builtin_http_post,
+                        => self.reach.uses_net = true,
+                        .builtin_audio_start, .builtin_audio_start_headless => self.reach.uses_audio = true,
+                        .builtin_ui_panel,
+                        .builtin_ui_end_panel,
+                        .builtin_ui_label,
+                        .builtin_ui_button,
+                        .builtin_ui_input,
+                        .builtin_ui_slider,
+                        .builtin_ui_canvas,
+                        .builtin_ui_a11y_count,
+                        .builtin_ui_a11y_has,
+                        .builtin_ui_layout_width,
+                        .builtin_ui_layout_height,
+                        => self.reach.uses_ui = true,
+                        else => {},
                     }
                 }
                 if (c.callee.kind == .field_access) {

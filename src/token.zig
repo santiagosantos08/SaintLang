@@ -52,12 +52,14 @@ pub const Token = struct {
         kw_comptime,
         kw_assert,
 
-        // Future milestone reserved keywords (M3-M4)
-        kw_view,
-        kw_window,
+        // M3 active keywords
         kw_extern,
         kw_unsafe,
+        kw_view,
+        kw_window,
         kw_key,
+
+        // Future milestone reserved keywords (M4)
         kw_type,
 
         // Delimiters & punctuation
@@ -77,6 +79,7 @@ pub const Token = struct {
         fat_arrow, // =>
         question, // ?
         at, // @
+        amp, // &
 
         // Operators
         plus, // +
@@ -106,11 +109,6 @@ pub const Token = struct {
 
     pub fn isReservedFuture(kind: Kind) bool {
         return switch (kind) {
-            .kw_view,
-            .kw_window,
-            .kw_extern,
-            .kw_unsafe,
-            .kw_key,
             .kw_type,
             => true,
             else => false,
