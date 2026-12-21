@@ -1,5 +1,7 @@
 const std = @import("std");
 const ast = @import("ast.zig");
+const modules_mod = @import("modules.zig");
+const LoadedProgram = modules_mod.LoadedProgram;
 const types_mod = @import("types.zig");
 const Type = types_mod.Type;
 const VarId = types_mod.VarId;
@@ -7,6 +9,12 @@ const checker_mod = @import("checker.zig");
 const TypedProgram = checker_mod.TypedProgram;
 const mvs_mod = @import("mvs.zig");
 const MvsResult = mvs_mod.MvsResult;
+const conc_mod = @import("concurrency.zig");
+const ConcurrencyResult = conc_mod.ConcurrencyResult;
+const react_mod = @import("reactivity.zig");
+const ReactivityGraph = react_mod.ReactivityGraph;
+const dce_mod = @import("dce.zig");
+const Reachability = dce_mod.Reachability;
 
 pub const embedded_runtime = @embedFile("runtime/saint_rt.zig");
 
@@ -21,46 +29,83 @@ pub const ZigCodegen = struct {
     allocator: std.mem.Allocator,
     typed: *const TypedProgram,
     mvs: *const MvsResult,
+    conc: *const ConcurrencyResult,
+    react: *const ReactivityGraph,
+    reach: *const Reachability,
     out: std.ArrayList(u8) = .empty,
     indent: usize = 0,
     tmp_counter: usize = 0,
+    /// True when emitting code inside a `react { ... }` block (routes temp strings to scratch arena).
+    in_react: bool = false,
+    /// Non-null when emitting code inside a parallel worker function (`ctx.v_<id>`).
+    parallel_ctx_vars: ?*const std.AutoHashMap(VarId, void) = null,
+    /// Bg-bound VarIds declared in the current function (committed at `sync` / `sync_wait`).
+    fn_bg_vars: std.ArrayList(VarId) = .empty,
 
-    pub fn init(allocator: std.mem.Allocator, typed: *const TypedProgram, mvs: *const MvsResult) ZigCodegen {
+    pub fn init(
+        allocator: std.mem.Allocator,
+        typed: *const TypedProgram,
+        mvs: *const MvsResult,
+        conc: *const ConcurrencyResult,
+        react: *const ReactivityGraph,
+        reach: *const Reachability,
+    ) ZigCodegen {
         return .{
             .allocator = allocator,
             .typed = typed,
             .mvs = mvs,
+            .conc = conc,
+            .react = react,
+            .reach = reach,
         };
     }
 
     pub fn deinit(self: *ZigCodegen) void {
         self.out.deinit(self.allocator);
+        self.fn_bg_vars.deinit(self.allocator);
     }
 
-    pub fn generate(self: *ZigCodegen, program: *const ast.Program) ![]const u8 {
+    pub fn generateLoaded(self: *ZigCodegen, loaded: *const LoadedProgram) ![]const u8 {
         try self.writeLine("const std = @import(\"std\");");
         try self.writeLine("const rt = @import(\"saint_rt.zig\");");
         try self.writeLine("");
 
-        // Emit structs and enums first.
-        for (program.decls) |*decl| {
-            switch (decl.kind) {
-                .struct_decl => |*s| try self.emitStruct(s),
-                .enum_decl => |*e| try self.emitEnum(e),
-                .fn_decl => {},
+        // Emit only DCE-reachable structs, enums, and machines across all modules.
+        for (loaded.modules) |*mod| {
+            for (mod.program.decls) |*decl| {
+                switch (decl.kind) {
+                    .struct_decl => |*s| {
+                        if (self.typed.registry.struct_by_name.get(s.name)) |sid| {
+                            if (self.reach.isStructReachable(sid)) try self.emitStruct(s);
+                        }
+                    },
+                    .enum_decl => |*e| {
+                        if (self.typed.registry.enum_by_name.get(e.name)) |eid| {
+                            if (self.reach.isEnumReachable(eid)) try self.emitEnum(e);
+                        }
+                    },
+                    .machine_decl => |*m| {
+                        if (self.typed.registry.machine_by_name.get(m.name)) |mid| {
+                            if (self.reach.isMachineReachable(mid)) try self.emitMachine(m);
+                        }
+                    },
+                    else => {},
+                }
             }
         }
 
-        // Emit functions.
-        for (program.decls) |*decl| {
-            if (decl.kind == .fn_decl) {
-                try self.emitFn(&decl.kind.fn_decl);
+        // Emit only DCE-reachable functions.
+        for (loaded.modules) |*mod| {
+            for (mod.program.decls) |*decl| {
+                if (decl.kind == .fn_decl) {
+                    if (self.reach.isFnReachable(decl.kind.fn_decl.name)) {
+                        try self.emitFn(&decl.kind.fn_decl);
+                    }
+                }
             }
         }
 
-        // Emit Zig main entrypoint wrapper.
         try self.emitMainEntry();
-
         return self.out.items;
     }
 
@@ -78,7 +123,6 @@ pub const ZigCodegen = struct {
             try self.writeRaw(",\n");
         }
 
-        // default()
         const struct_ty: Type = .{ .struct_t = sid };
         if (self.typed.registry.hasDefault(&struct_ty)) {
             try self.writeLine("");
@@ -102,7 +146,6 @@ pub const ZigCodegen = struct {
             try self.writeLine("}");
         }
 
-        // clone()
         try self.writeLine("");
         try self.writeFmt("pub fn clone(self: St_{s}) St_{s} {{\n", .{ s.name, s.name });
         self.indent += 1;
@@ -119,7 +162,6 @@ pub const ZigCodegen = struct {
         self.indent -= 1;
         try self.writeLine("}");
 
-        // deinit()
         try self.writeLine("");
         try self.writeFmt("pub fn deinit(self: *St_{s}) void {{\n", .{s.name});
         self.indent += 1;
@@ -144,15 +186,37 @@ pub const ZigCodegen = struct {
     fn emitEnum(self: *ZigCodegen, e: *const ast.EnumDecl) !void {
         const eid = self.typed.registry.enum_by_name.get(e.name) orelse return;
         const edef = self.typed.registry.enums.items[eid];
+        try self.emitTaggedUnion(e.name, edef.variants, edef.default_variant);
+    }
 
-        try self.writeFmt("const St_{s} = union(enum) {{\n", .{e.name});
+    fn emitMachine(self: *ZigCodegen, m: *const ast.MachineDecl) !void {
+        const mid = self.typed.registry.machine_by_name.get(m.name) orelse return;
+        const mdef = self.typed.registry.machines.items[mid];
+        try self.emitTaggedUnion(m.name, mdef.states, null);
+    }
+
+    fn emitTaggedUnion(
+        self: *ZigCodegen,
+        name: []const u8,
+        variants: []const types_mod.EnumVariantDef,
+        default_variant: ?usize,
+    ) !void {
+        try self.writeFmt("const St_{s} = union(enum) {{\n", .{name});
         self.indent += 1;
 
-        for (edef.variants) |v| {
+        for (variants) |v| {
             try self.writeIndent();
             try self.writeFmt("v_{s}: ", .{v.name});
             if (v.payload_types.len == 0) {
                 try self.writeRaw("void,\n");
+            } else if (v.payload_field_names.len > 0) {
+                try self.writeRaw("struct { ");
+                for (v.payload_field_names, v.payload_types, 0..) |fnm, pt, idx| {
+                    if (idx > 0) try self.writeRaw(", ");
+                    try self.writeFmt("{s}: ", .{fnm});
+                    try self.emitType(pt);
+                }
+                try self.writeRaw(" },\n");
             } else if (v.payload_types.len == 1) {
                 try self.emitType(v.payload_types[0]);
                 try self.writeRaw(",\n");
@@ -166,11 +230,10 @@ pub const ZigCodegen = struct {
             }
         }
 
-        // default() if @default is present
-        if (edef.default_variant) |dv| {
-            const v = edef.variants[dv];
+        if (default_variant) |dv| {
+            const v = variants[dv];
             try self.writeLine("");
-            try self.writeFmt("pub fn default() St_{s} {{\n", .{e.name});
+            try self.writeFmt("pub fn default() St_{s} {{\n", .{name});
             self.indent += 1;
             if (v.payload_types.len == 0) {
                 try self.writeFmt("return .v_{s};\n", .{v.name});
@@ -194,14 +257,23 @@ pub const ZigCodegen = struct {
 
         // clone()
         try self.writeLine("");
-        try self.writeFmt("pub fn clone(self: St_{s}) St_{s} {{\n", .{ e.name, e.name });
+        try self.writeFmt("pub fn clone(self: St_{s}) St_{s} {{\n", .{ name, name });
         self.indent += 1;
         try self.writeLine("return switch (self) {");
         self.indent += 1;
-        for (edef.variants) |v| {
+        for (variants) |v| {
             try self.writeIndent();
             if (v.payload_types.len == 0) {
                 try self.writeFmt(".v_{s} => .v_{s},\n", .{ v.name, v.name });
+            } else if (v.payload_field_names.len > 0) {
+                try self.writeFmt(".v_{s} => |p| .{{ .v_{s} = .{{ ", .{ v.name, v.name });
+                for (v.payload_field_names, v.payload_types, 0..) |fnm, pt, idx| {
+                    if (idx > 0) try self.writeRaw(", ");
+                    try self.writeFmt(".{s} = rt.cloneAny(", .{fnm});
+                    try self.emitType(pt);
+                    try self.writeFmt(", p.{s})", .{fnm});
+                }
+                try self.writeRaw(" } },\n");
             } else if (v.payload_types.len == 1) {
                 try self.writeFmt(".v_{s} => |p| .{{ .v_{s} = rt.cloneAny(", .{ v.name, v.name });
                 try self.emitType(v.payload_types[0]);
@@ -224,14 +296,22 @@ pub const ZigCodegen = struct {
 
         // deinit()
         try self.writeLine("");
-        try self.writeFmt("pub fn deinit(self: *St_{s}) void {{\n", .{e.name});
+        try self.writeFmt("pub fn deinit(self: *St_{s}) void {{\n", .{name});
         self.indent += 1;
         try self.writeLine("switch (self.*) {");
         self.indent += 1;
-        for (edef.variants) |v| {
+        for (variants) |v| {
             try self.writeIndent();
             if (v.payload_types.len == 0) {
                 try self.writeFmt(".v_{s} => {{}},\n", .{v.name});
+            } else if (v.payload_field_names.len > 0) {
+                try self.writeFmt(".v_{s} => |*p| {{ ", .{v.name});
+                for (v.payload_field_names, v.payload_types) |fnm, pt| {
+                    try self.writeRaw("rt.deinitAny(");
+                    try self.emitType(pt);
+                    try self.writeFmt(", &p.{s}); ", .{fnm});
+                }
+                try self.writeRaw("},\n");
             } else if (v.payload_types.len == 1) {
                 try self.writeFmt(".v_{s} => |*p| rt.deinitAny(", .{v.name});
                 try self.emitType(v.payload_types[0]);
@@ -259,6 +339,7 @@ pub const ZigCodegen = struct {
     fn emitFn(self: *ZigCodegen, f: *const ast.FnDecl) !void {
         const fn_def = self.typed.registry.fns.get(f.name) orelse return;
         const zig_name = if (std.mem.eql(u8, f.name, "main")) "saint_main" else f.name;
+        self.fn_bg_vars.clearRetainingCapacity();
 
         try self.writeFmt("fn {s}(", .{zig_name});
         for (f.params, fn_def.params, 0..) |*p_ast, p_def, idx| {
@@ -282,9 +363,7 @@ pub const ZigCodegen = struct {
                     try self.writeRaw("*");
                     try self.emitType(p_def.ty);
                 },
-                .move => {
-                    try self.emitType(p_def.ty);
-                },
+                .move => try self.emitType(p_def.ty),
             }
         }
         try self.writeRaw(") ");
@@ -292,7 +371,6 @@ pub const ZigCodegen = struct {
         try self.writeRaw(" {\n");
         self.indent += 1;
 
-        // Bind `move` parameters into mutable local copies with `defer deinit()`.
         for (f.params, fn_def.params) |*p_ast, p_def| {
             const vinfo = self.typed.param_vars.get(p_ast).?;
             if (p_def.mode == .move) {
@@ -314,10 +392,17 @@ pub const ZigCodegen = struct {
                     }
                 }
             } else {
-                // Silence Zig unused parameter warning if unused.
                 try self.writeIndent();
                 try self.writeFmt("_ = &v_{d};\n", .{vinfo.id});
             }
+        }
+
+        // Emit `requires(...)` runtime guards.
+        for (f.requires_clauses) |req| {
+            try self.writeIndent();
+            try self.writeRaw("if (!(");
+            try self.emitExpr(req, false);
+            try self.writeRaw(")) @panic(\"SaintLang requires(...) contract failed!\");\n");
         }
 
         for (f.body.stmts) |stmt| {
@@ -335,10 +420,12 @@ pub const ZigCodegen = struct {
         self.indent += 1;
         try self.writeLine("rt.initRuntime(init.io);");
         try self.writeLine("defer rt.deinitRuntime();");
+        if (self.reach.uses_bg_runtime) {
+            try self.writeLine("rt.initBgRuntime();");
+            try self.writeLine("defer rt.deinitBgRuntime();");
+        }
         switch (main_def.return_type.*) {
-            .void_t => {
-                try self.writeLine("saint_main();");
-            },
+            .void_t => try self.writeLine("saint_main();"),
             .result_t => |r| {
                 try self.writeLine("var res = saint_main();");
                 try self.writeLine("switch (res) {");
@@ -361,37 +448,93 @@ pub const ZigCodegen = struct {
         try self.writeLine("}");
     }
 
-    fn emitBlock(self: *ZigCodegen, block: *const ast.Block) anyerror!void {
-        try self.writeLine("{");
-        self.indent += 1;
-        for (block.stmts) |stmt| {
-            try self.emitStmt(stmt);
-        }
-        self.indent -= 1;
-        try self.writeLine("}");
-    }
-
     fn emitStmt(self: *ZigCodegen, stmt: *const ast.Stmt) anyerror!void {
         switch (stmt.kind) {
+            .comptime_assert => {}, // Verified statically at compile time.
             .var_decl => |vd| {
                 const vinfo = self.typed.var_decls.get(stmt).?;
                 const is_heap = self.typed.registry.isHeapBacked(vinfo.ty);
+                const lock_info = self.conc.getLock(vinfo.id);
+                const is_bg_var = self.typed.bg_bound_vars.contains(vinfo.id);
 
+                // Emit bg slot if this variable is bg-bound.
+                if (is_bg_var) {
+                    const inner_t = self.typed.bg_bound_vars.get(vinfo.id).?;
+                    try self.fn_bg_vars.append(self.allocator, vinfo.id);
+                    try self.writeIndent();
+                    try self.writeFmt("var v_{d}_slot: rt.BgSlot(", .{vinfo.id});
+                    try self.emitType(inner_t);
+                    try self.writeRaw(") = .{};\n");
+                    try self.writeIndent();
+                    try self.writeFmt("defer v_{d}_slot.deinit();\n", .{vinfo.id});
+                }
+
+                // Emit dirty flag if tracked by reactivity.
+                if (self.react.tracked_vars.contains(vinfo.id)) {
+                    try self.writeIndent();
+                    try self.writeFmt("var v_{d}_dirty: bool = {s}; _ = &v_{d}_dirty;\n", .{
+                        vinfo.id,
+                        if (vd.init.kind == .bg_expr) "false" else "true",
+                        vinfo.id,
+                    });
+                }
+
+                // Emit variable declaration (wrapped in auto-lock if inferred by concurrency.zig).
                 try self.writeIndent();
-                if (vinfo.is_mut or is_heap) {
+                if (lock_info) |li| {
+                    switch (li.kind) {
+                        .atomic => {
+                            try self.writeFmt("var v_{d} = rt.SaintAtomic(", .{vinfo.id});
+                            try self.emitType(vinfo.ty);
+                            try self.writeRaw(").init(");
+                            try self.emitExpr(vd.init, true);
+                            try self.writeRaw(");\n");
+                            try self.writeIndent();
+                            try self.writeFmt("_ = &v_{d};\n", .{vinfo.id});
+                            return;
+                        },
+                        .mutex => {
+                            try self.writeFmt("var v_{d} = rt.SaintMutex(", .{vinfo.id});
+                            try self.emitType(vinfo.ty);
+                            try self.writeRaw(").init(");
+                            try self.emitExpr(vd.init, true);
+                            try self.writeRaw(");\n");
+                            try self.writeIndent();
+                            try self.writeFmt("defer v_{d}.deinit();\n", .{vinfo.id});
+                            return;
+                        },
+                        .rwlock => {
+                            try self.writeFmt("var v_{d} = rt.SaintRwLock(", .{vinfo.id});
+                            try self.emitType(vinfo.ty);
+                            try self.writeRaw(").init(");
+                            try self.emitExpr(vd.init, true);
+                            try self.writeRaw(");\n");
+                            try self.writeIndent();
+                            try self.writeFmt("defer v_{d}.deinit();\n", .{vinfo.id});
+                            return;
+                        },
+                        .none => {},
+                    }
+                }
+
+                if (vinfo.is_mut or is_heap or is_bg_var) {
                     try self.writeFmt("var v_{d}: ", .{vinfo.id});
                 } else {
                     try self.writeFmt("const v_{d}: ", .{vinfo.id});
                 }
                 try self.emitType(vinfo.ty);
                 try self.writeRaw(" = ");
-                try self.emitExpr(vd.init, true);
+                if (vd.init.kind == .bg_expr) {
+                    try self.writeRaw(".none");
+                } else {
+                    try self.emitExpr(vd.init, true);
+                }
                 try self.writeRaw(";\n");
 
                 try self.writeIndent();
                 try self.writeFmt("_ = &v_{d};\n", .{vinfo.id});
 
-                if (is_heap) {
+                if (is_heap and !self.mvs.scratch_vars.contains(vinfo.id)) {
                     if (self.mvs.ever_moved_vars.contains(vinfo.id)) {
                         try self.writeIndent();
                         try self.writeFmt("var v_{d}_moved: bool = false;\n", .{vinfo.id});
@@ -405,6 +548,11 @@ pub const ZigCodegen = struct {
                         try self.emitType(vinfo.ty);
                         try self.writeFmt(", &v_{d});\n", .{vinfo.id});
                     }
+                }
+
+                // Dispatch background task if initialized with `bg expr`.
+                if (vd.init.kind == .bg_expr) {
+                    try self.emitBgDispatch(vinfo.id, vd.init.kind.bg_expr);
                 }
             },
             .return_stmt => |rs| {
@@ -436,9 +584,7 @@ pub const ZigCodegen = struct {
                             self.indent -= 1;
                             try self.writeLine("}");
                         },
-                        .else_if => |elif| {
-                            try self.emitStmtInline(elif);
-                        },
+                        .else_if => |elif| try self.emitStmtInline(elif),
                     }
                 } else {
                     try self.writeLine("}");
@@ -471,10 +617,60 @@ pub const ZigCodegen = struct {
                 self.indent -= 1;
                 try self.writeLine("}");
             },
+            .parallel_for => |fs| {
+                try self.emitParallelFor(stmt, &fs);
+            },
+            .parallel_block => |*blk| {
+                try self.emitParallelBlock(stmt, blk);
+            },
+            .sync_stmt => |sk| {
+                try self.emitSyncStmt(sk);
+            },
+            .react_block => |*blk| {
+                try self.emitReactBlock(stmt, blk);
+            },
             .match_stmt => |ms| {
                 try self.emitMatchStmt(&ms);
             },
             .assign_stmt => |as| {
+                // Handle `x = bg expr` assignment.
+                if (as.value.kind == .bg_expr and as.target.kind == .path) {
+                    if (self.typed.ident_refs.get(as.target)) |vi| {
+                        try self.emitBgDispatch(vi.id, as.value.kind.bg_expr);
+                        return;
+                    }
+                }
+
+                // Handle auto-atomic variable assignment / compound assignment.
+                if (as.target.kind == .path) {
+                    if (self.typed.ident_refs.get(as.target)) |vi| {
+                        if (self.conc.getLock(vi.id)) |li| {
+                            if (li.kind == .atomic) {
+                                try self.writeIndent();
+                                if (as.op == .add_assign) {
+                                    try self.writeRaw("_ = ");
+                                    try self.emitVarPrefix(vi.id);
+                                    try self.writeRaw(".fetch_add(");
+                                    try self.emitExpr(as.value, false);
+                                    try self.writeRaw(");\n");
+                                } else if (as.op == .sub_assign) {
+                                    try self.writeRaw("_ = ");
+                                    try self.emitVarPrefix(vi.id);
+                                    try self.writeRaw(".fetch_add(-(");
+                                    try self.emitExpr(as.value, false);
+                                    try self.writeRaw("));\n");
+                                } else {
+                                    try self.emitVarPrefix(vi.id);
+                                    try self.writeRaw(".store(");
+                                    try self.emitExpr(as.value, false);
+                                    try self.writeRaw(");\n");
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+
                 const target_ty = self.typed.getExprType(as.target);
                 const is_heap = self.typed.registry.isHeapBacked(target_ty);
 
@@ -485,7 +681,6 @@ pub const ZigCodegen = struct {
                     try self.emitExpr(as.value, true);
                     try self.writeRaw("; ");
 
-                    // Free old value before overwriting (unless variable was moved).
                     if (as.target.kind == .path) {
                         if (self.typed.ident_refs.get(as.target)) |vi| {
                             if (self.mvs.ever_moved_vars.contains(vi.id)) {
@@ -503,6 +698,9 @@ pub const ZigCodegen = struct {
                             try self.writeFmt(" = __rhs_{d}; ", .{tmp});
                             if (self.mvs.ever_moved_vars.contains(vi.id)) {
                                 try self.writeFmt("v_{d}_moved = false; ", .{vi.id});
+                            }
+                            if (self.react.tracked_vars.contains(vi.id)) {
+                                try self.writeFmt("v_{d}_dirty = true; ", .{vi.id});
                             }
                             try self.writeRaw("}\n");
                             return;
@@ -531,6 +729,15 @@ pub const ZigCodegen = struct {
                 try self.writeRaw(op_str);
                 try self.emitExpr(as.value, true);
                 try self.writeRaw(";\n");
+
+                if (as.target.kind == .path) {
+                    if (self.typed.ident_refs.get(as.target)) |vi| {
+                        if (self.react.tracked_vars.contains(vi.id)) {
+                            try self.writeIndent();
+                            try self.writeFmt("v_{d}_dirty = true;\n", .{vi.id});
+                        }
+                    }
+                }
             },
             .expr_stmt => |e| {
                 const ety = self.typed.getExprType(e);
@@ -556,8 +763,314 @@ pub const ZigCodegen = struct {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Structured Parallelism Lowering (`parallel` & `parallel for`)
+    // -------------------------------------------------------------------------
+
+    fn emitParallelFor(self: *ZigCodegen, stmt: *const ast.Stmt, fs: *const ast.Stmt.ForStmt) !void {
+        const region = self.conc.regions.get(stmt) orelse conc_mod.ParallelRegionInfo{ .captured_vars = &.{}, .ordered_locks = &.{} };
+        const loop_vi = self.typed.var_decls.get(stmt).?;
+        const elem_ty = loop_vi.ty;
+        const tmp = self.nextTmp();
+
+        var cap_set = std.AutoHashMap(VarId, void).init(self.allocator);
+        defer cap_set.deinit();
+        for (region.captured_vars) |vid| try cap_set.put(vid, {});
+
+        try self.writeLine("{");
+        self.indent += 1;
+
+        // Build Ctx struct capturing pointers to outer variables (safe because all threads join before block exit!).
+        try self.writeFmt("const __PforCtx_{d} = struct {{\n", .{tmp});
+        self.indent += 1;
+        if (fs.is_inout) {
+            try self.writeIndent();
+            try self.writeRaw("slice: []");
+            try self.emitType(elem_ty);
+            try self.writeRaw(",\n");
+        } else {
+            try self.writeIndent();
+            try self.writeRaw("slice: []const ");
+            try self.emitType(elem_ty);
+            try self.writeRaw(",\n");
+        }
+        for (region.captured_vars) |vid| {
+            const vi = self.typed.all_vars.get(vid).?;
+            try self.writeIndent();
+            try self.writeFmt("v_{d}: *", .{vid});
+            try self.emitCapturedType(vid, vi.ty);
+            try self.writeRaw(",\n");
+        }
+        self.indent -= 1;
+        try self.writeLine("};");
+
+        // Worker function running on a chunk [start..end) of the slice.
+        try self.writeFmt("const __pfor_worker_{d} = struct {{\n", .{tmp});
+        self.indent += 1;
+        try self.writeFmt("fn run(ctx: __PforCtx_{d}, start: usize, end: usize) void {{\n", .{tmp});
+        self.indent += 1;
+        try self.writeLine("var __i = start;");
+        try self.writeLine("while (__i < end) : (__i += 1) {");
+        self.indent += 1;
+        if (fs.is_inout) {
+            try self.writeIndent();
+            try self.writeFmt("const v_{d} = &ctx.slice[__i]; _ = &v_{d};\n", .{ loop_vi.id, loop_vi.id });
+        } else {
+            try self.writeIndent();
+            try self.writeFmt("const v_{d} = ctx.slice[__i]; _ = &v_{d};\n", .{ loop_vi.id, loop_vi.id });
+        }
+
+        // Acquire auto-locks in deterministic ascending lock_id order!
+        for (region.ordered_locks) |lvid| {
+            try self.writeIndent();
+            try self.writeFmt("ctx.v_{d}.lock();\n", .{lvid});
+            try self.writeIndent();
+            try self.writeFmt("defer ctx.v_{d}.unlock();\n", .{lvid});
+        }
+
+        const prev_ctx = self.parallel_ctx_vars;
+        self.parallel_ctx_vars = &cap_set;
+        for (fs.body.stmts) |s| try self.emitStmt(s);
+        self.parallel_ctx_vars = prev_ctx;
+
+        self.indent -= 1;
+        try self.writeLine("}");
+        self.indent -= 1;
+        try self.writeLine("}");
+        self.indent -= 1;
+        try self.writeLine("}.run;");
+
+        // Instantiate context and spawn up to 4 threads, joining all before exit.
+        try self.writeIndent();
+        try self.writeFmt("const __ctx_{d} = __PforCtx_{d}{{ .slice = ", .{ tmp, tmp });
+        try self.emitExpr(fs.iterable, false);
+        try self.writeRaw(if (fs.is_inout) ".slice()" else ".constSlice()");
+        for (region.captured_vars) |vid| {
+            try self.writeFmt(", .v_{d} = &v_{d}", .{ vid, vid });
+        }
+        try self.writeRaw(" };\n");
+
+        try self.writeFmt("const __total_{d} = __ctx_{d}.slice.len;\n", .{ tmp, tmp });
+        try self.writeFmt("const __nthreads_{d}: usize = @min(__total_{d}, 4);\n", .{ tmp, tmp });
+        try self.writeFmt("if (__nthreads_{d} <= 1) {{\n", .{tmp});
+        self.indent += 1;
+        try self.writeFmt("__pfor_worker_{d}(__ctx_{d}, 0, __total_{d});\n", .{ tmp, tmp, tmp });
+        self.indent -= 1;
+        try self.writeLine("} else {");
+        self.indent += 1;
+        try self.writeFmt("var __threads_{d}: [4]std.Thread = undefined;\n", .{tmp});
+        try self.writeFmt("const __chunk_{d} = (__total_{d} + __nthreads_{d} - 1) / __nthreads_{d};\n", .{ tmp, tmp, tmp, tmp });
+        try self.writeFmt("var __spawned_{d}: usize = 0;\n", .{tmp});
+        try self.writeFmt("var __ti_{d}: usize = 0;\n", .{tmp});
+        try self.writeFmt("while (__ti_{d} < __nthreads_{d}) : (__ti_{d} += 1) {{\n", .{ tmp, tmp, tmp });
+        self.indent += 1;
+        try self.writeFmt("const __s = __ti_{d} * __chunk_{d};\n", .{ tmp, tmp });
+        try self.writeFmt("if (__s >= __total_{d}) break;\n", .{tmp});
+        try self.writeFmt("const __e = @min(__s + __chunk_{d}, __total_{d});\n", .{ tmp, tmp });
+        try self.writeFmt("__threads_{d}[__spawned_{d}] = std.Thread.spawn(.{{}}, __pfor_worker_{d}, .{{ __ctx_{d}, __s, __e }}) catch @panic(\"thread spawn failed\");\n", .{ tmp, tmp, tmp, tmp });
+        try self.writeFmt("__spawned_{d} += 1;\n", .{tmp});
+        self.indent -= 1;
+        try self.writeLine("}");
+        try self.writeFmt("for (__threads_{d}[0..__spawned_{d}]) |__t| __t.join();\n", .{ tmp, tmp });
+        self.indent -= 1;
+        try self.writeLine("}");
+
+        self.indent -= 1;
+        try self.writeLine("}");
+    }
+
+    fn emitParallelBlock(self: *ZigCodegen, stmt: *const ast.Stmt, blk: *const ast.Block) !void {
+        const region = self.conc.regions.get(stmt) orelse conc_mod.ParallelRegionInfo{ .captured_vars = &.{}, .ordered_locks = &.{} };
+        const tmp = self.nextTmp();
+
+        var cap_set = std.AutoHashMap(VarId, void).init(self.allocator);
+        defer cap_set.deinit();
+        for (region.captured_vars) |vid| try cap_set.put(vid, {});
+
+        try self.writeLine("{");
+        self.indent += 1;
+
+        try self.writeFmt("const __PblkCtx_{d} = struct {{\n", .{tmp});
+        self.indent += 1;
+        for (region.captured_vars) |vid| {
+            const vi = self.typed.all_vars.get(vid).?;
+            try self.writeIndent();
+            try self.writeFmt("v_{d}: *", .{vid});
+            try self.emitCapturedType(vid, vi.ty);
+            try self.writeRaw(",\n");
+        }
+        self.indent -= 1;
+        try self.writeLine("};");
+
+        try self.writeIndent();
+        try self.writeFmt("const __ctx_{d} = __PblkCtx_{d}{{ ", .{ tmp, tmp });
+        for (region.captured_vars, 0..) |vid, idx| {
+            if (idx > 0) try self.writeRaw(", ");
+            try self.writeFmt(".v_{d} = &v_{d}", .{ vid, vid });
+        }
+        try self.writeRaw(" };\n");
+        try self.writeFmt("_ = &__ctx_{d};\n", .{tmp});
+
+        try self.writeFmt("var __threads_{d}: [{d}]std.Thread = undefined;\n", .{ tmp, blk.stmts.len });
+
+        const prev_ctx = self.parallel_ctx_vars;
+        self.parallel_ctx_vars = &cap_set;
+        for (blk.stmts, 0..) |s, sidx| {
+            try self.writeFmt("const __pw_{d}_{d} = struct {{ fn run(ctx: __PblkCtx_{d}) void {{\n", .{ tmp, sidx, tmp });
+            self.indent += 1;
+            try self.writeLine("_ = &ctx;");
+            for (region.ordered_locks) |lvid| {
+                try self.writeIndent();
+                try self.writeFmt("ctx.v_{d}.lock();\n", .{lvid});
+                try self.writeIndent();
+                try self.writeFmt("defer ctx.v_{d}.unlock();\n", .{lvid});
+            }
+            try self.emitStmt(s);
+            self.indent -= 1;
+            try self.writeLine("} }.run;");
+            try self.writeFmt("__threads_{d}[{d}] = std.Thread.spawn(.{{}}, __pw_{d}_{d}, .{{__ctx_{d}}}) catch @panic(\"thread spawn failed\");\n", .{ tmp, sidx, tmp, sidx, tmp });
+        }
+        self.parallel_ctx_vars = prev_ctx;
+
+        try self.writeFmt("for (__threads_{d}) |__t| __t.join();\n", .{tmp});
+
+        self.indent -= 1;
+        try self.writeLine("}");
+    }
+
+    fn emitCapturedType(self: *ZigCodegen, vid: VarId, ty: *const Type) !void {
+        if (self.conc.getLock(vid)) |li| {
+            switch (li.kind) {
+                .atomic => {
+                    try self.writeRaw("rt.SaintAtomic(");
+                    try self.emitType(ty);
+                    try self.writeRaw(")");
+                    return;
+                },
+                .mutex => {
+                    try self.writeRaw("rt.SaintMutex(");
+                    try self.emitType(ty);
+                    try self.writeRaw(")");
+                    return;
+                },
+                .rwlock => {
+                    try self.writeRaw("rt.SaintRwLock(");
+                    try self.emitType(ty);
+                    try self.writeRaw(")");
+                    return;
+                },
+                .none => {},
+            }
+        }
+        try self.emitType(ty);
+    }
+
+    // -------------------------------------------------------------------------
+    // Background Tasks (`bg`), `sync` / `sync_wait`, and `react` Lowering
+    // -------------------------------------------------------------------------
+
+    fn emitBgDispatch(self: *ZigCodegen, target_vid: VarId, inner_expr: *const ast.Expr) !void {
+        const inner_t = self.typed.bg_bound_vars.get(target_vid) orelse self.typed.getExprType(inner_expr);
+        const tmp = self.nextTmp();
+
+        try self.writeLine("{");
+        self.indent += 1;
+        try self.writeLine("rt.bgTaskStart();");
+        try self.writeFmt("const __bg_fn_{d} = struct {{\n", .{tmp});
+        self.indent += 1;
+        try self.writeIndent();
+        try self.writeRaw("fn run(slot: *rt.BgSlot(");
+        try self.emitType(inner_t);
+        try self.writeRaw(")) void {\n");
+        self.indent += 1;
+        try self.writeIndent();
+        try self.writeRaw("const __res = ");
+        try self.emitExpr(inner_expr, true);
+        try self.writeRaw(";\n");
+        try self.writeLine("slot.store(__res);");
+        self.indent -= 1;
+        try self.writeLine("}");
+        self.indent -= 1;
+        try self.writeLine("}.run;");
+        try self.writeIndent();
+        try self.writeFmt("const __bgt_{d} = std.Thread.spawn(.{{}}, __bg_fn_{d}, .{{&v_{d}_slot}}) catch @panic(\"bg spawn failed\");\n", .{ tmp, tmp, target_vid });
+        try self.writeIndent();
+        try self.writeFmt("rt.bgRegisterThread(__bgt_{d});\n", .{tmp});
+        self.indent -= 1;
+        try self.writeLine("}");
+    }
+
+    fn emitSyncStmt(self: *ZigCodegen, kind: ast.Stmt.SyncKind) !void {
+        if (kind == .blocking) {
+            try self.writeLine("rt.bgWaitForAny();");
+        } else {
+            try self.writeLine("rt.bgClearReadyEvents();");
+        }
+        // Swap all completed bg results into their bound variables and mark dirty!
+        for (self.fn_bg_vars.items) |vid| {
+            const vinfo = self.typed.all_vars.get(vid).?;
+            try self.writeIndent();
+            try self.writeFmt("if (v_{d}_slot.takeReady()) |__bg_val| {{\n", .{vid});
+            self.indent += 1;
+            try self.writeIndent();
+            try self.writeRaw("rt.deinitAny(");
+            try self.emitType(vinfo.ty);
+            try self.writeFmt(", &v_{d});\n", .{vid});
+            try self.writeIndent();
+            try self.writeFmt("v_{d} = .{{ .some = __bg_val }};\n", .{vid});
+            if (self.react.tracked_vars.contains(vid)) {
+                try self.writeIndent();
+                try self.writeFmt("v_{d}_dirty = true;\n", .{vid});
+            }
+            self.indent -= 1;
+            try self.writeLine("}");
+        }
+        // O(1) Frame Scratch Arena reset at every `sync`!
+        if (self.reach.uses_scratch_arena) {
+            try self.writeLine("rt.resetScratchArena();");
+        }
+    }
+
+    fn emitReactBlock(self: *ZigCodegen, stmt: *const ast.Stmt, blk: *const ast.Block) !void {
+        const info = self.react.blocks.get(stmt);
+        const prev_react = self.in_react;
+        self.in_react = true;
+        defer self.in_react = prev_react;
+
+        if (info) |rb| {
+            var cleared = std.AutoHashMap(VarId, void).init(self.allocator);
+            defer cleared.deinit();
+
+            for (rb.units) |unit| {
+                if (unit.deps.len > 0) {
+                    try self.writeIndent();
+                    try self.writeRaw("if (");
+                    for (unit.deps, 0..) |dep_vid, idx| {
+                        if (idx > 0) try self.writeRaw(" or ");
+                        try self.writeFmt("v_{d}_dirty", .{dep_vid});
+                        try cleared.put(dep_vid, {});
+                    }
+                    try self.writeRaw(") {\n");
+                    self.indent += 1;
+                    try self.emitStmt(unit.stmt);
+                    self.indent -= 1;
+                    try self.writeLine("}");
+                } else {
+                    try self.emitStmt(unit.stmt);
+                }
+            }
+
+            var cit = cleared.keyIterator();
+            while (cit.next()) |vid_ptr| {
+                try self.writeIndent();
+                try self.writeFmt("v_{d}_dirty = false;\n", .{vid_ptr.*});
+            }
+        } else {
+            for (blk.stmts) |s| try self.emitStmt(s);
+        }
+    }
+
     fn emitStmtInline(self: *ZigCodegen, stmt: *const ast.Stmt) anyerror!void {
-        // Used for `else if ...` without leading indent.
         const ifs = stmt.kind.if_stmt;
         try self.writeRaw("if (");
         try self.emitExpr(ifs.cond, false);
@@ -586,7 +1099,6 @@ pub const ZigCodegen = struct {
     fn emitMatchStmt(self: *ZigCodegen, ms: *const ast.Stmt.MatchStmt) !void {
         const scrut_ty = self.typed.getExprType(ms.scrutinee);
 
-        // Strings can't be switched in Zig directly; lower to if/else chain.
         if (scrut_ty.* == .string_t) {
             const tmp = self.nextTmp();
             try self.writeIndent();
@@ -616,10 +1128,22 @@ pub const ZigCodegen = struct {
             return;
         }
 
-        try self.writeIndent();
-        try self.writeRaw("switch (");
-        try self.emitExpr(ms.scrutinee, false);
-        try self.writeRaw(") {\n");
+        const scrut_is_temp = self.typed.registry.isHeapBacked(scrut_ty) and !self.isBorrowedPlace(ms.scrutinee);
+        if (scrut_is_temp) {
+            const mtmp = self.nextTmp();
+            try self.writeIndent();
+            try self.writeFmt("{{ var __ms_{d} = ", .{mtmp});
+            try self.emitExpr(ms.scrutinee, true);
+            try self.writeFmt("; defer rt.deinitAny(@TypeOf(__ms_{d}), &__ms_{d});\n", .{ mtmp, mtmp });
+            self.indent += 1;
+            try self.writeIndent();
+            try self.writeFmt("switch (__ms_{d}) {{\n", .{mtmp});
+        } else {
+            try self.writeIndent();
+            try self.writeRaw("switch (");
+            try self.emitExpr(ms.scrutinee, false);
+            try self.writeRaw(") {\n");
+        }
         self.indent += 1;
 
         for (ms.arms) |*arm| {
@@ -649,15 +1173,36 @@ pub const ZigCodegen = struct {
                                 try self.writeFmt(".err => |v_{d}| ", .{bindings[0].id});
                             }
                         },
-                        .enum_t => {
+                        .enum_t, .machine_t => {
+                            const has_named_fields = blk: {
+                                if (scrut_ty.* == .machine_t) {
+                                    const mdef = self.typed.registry.machines.items[scrut_ty.machine_t];
+                                    if (mdef.findState(vname)) |sidx| {
+                                        break :blk mdef.states[sidx].payload_field_names.len > 0;
+                                    }
+                                }
+                                break :blk false;
+                            };
+
                             if (bindings.len == 0) {
                                 try self.writeFmt(".v_{s} => ", .{vname});
+                            } else if (has_named_fields) {
+                                const ptmp = self.nextTmp();
+                                try self.writeFmt(".v_{s} => |__p_{d}| {{\n", .{ vname, ptmp });
+                                self.indent += 1;
+                                for (bindings) |b| {
+                                    try self.writeIndent();
+                                    try self.writeFmt("const v_{d} = __p_{d}.{s}; _ = &v_{d};\n", .{ b.id, ptmp, b.name, b.id });
+                                }
+                                try self.emitMatchArmBody(&arm.body);
+                                self.indent -= 1;
+                                try self.writeLine("},");
+                                continue;
                             } else if (bindings.len == 1) {
                                 try self.writeFmt(".v_{s} => |v_{d}| ", .{ vname, bindings[0].id });
                             } else {
                                 const ptmp = self.nextTmp();
-                                try self.writeFmt(".v_{s} => |__p_{d}| ", .{ vname, ptmp });
-                                try self.writeRaw("{\n");
+                                try self.writeFmt(".v_{s} => |__p_{d}| {{\n", .{ vname, ptmp });
                                 self.indent += 1;
                                 for (bindings, 0..) |b, bidx| {
                                     try self.writeIndent();
@@ -687,6 +1232,10 @@ pub const ZigCodegen = struct {
 
         self.indent -= 1;
         try self.writeLine("}");
+        if (scrut_is_temp) {
+            self.indent -= 1;
+            try self.writeLine("}");
+        }
     }
 
     fn emitMatchArmBody(self: *ZigCodegen, body: *const ast.MatchArm.Body) !void {
@@ -714,6 +1263,16 @@ pub const ZigCodegen = struct {
     }
 
     fn emitExpr(self: *ZigCodegen, expr: *const ast.Expr, is_owned_dest: bool) anyerror!void {
+        if (self.typed.runtime_checks.get(expr)) |rb| {
+            try self.writeRaw("rt.checkRange(");
+            try self.emitExprRaw(expr, is_owned_dest);
+            try self.writeFmt(", {d}, {d})", .{ rb.min, rb.max });
+            return;
+        }
+        try self.emitExprRaw(expr, is_owned_dest);
+    }
+
+    fn emitExprRaw(self: *ZigCodegen, expr: *const ast.Expr, is_owned_dest: bool) anyerror!void {
         switch (expr.kind) {
             .int_lit => |n| try self.writeFmt("{d}", .{n}),
             .float_lit => |f| try self.writeFmt("{d}", .{f}),
@@ -724,9 +1283,12 @@ pub const ZigCodegen = struct {
                 try self.emitZigString(s);
                 try self.writeRaw(")");
             },
+            .bg_expr => {
+                try self.writeRaw(".none");
+            },
             .path => {
                 if (self.typed.enum_unit_vals.get(expr)) |ev| {
-                    if (ev.enum_id == null) {
+                    if (ev.enum_id == null and ev.machine_id == null) {
                         try self.writeRaw(".none");
                     } else {
                         try self.writeFmt(".v_{s}", .{ev.variant_name});
@@ -734,19 +1296,59 @@ pub const ZigCodegen = struct {
                     return;
                 }
                 if (self.typed.ident_refs.get(expr)) |vi| {
+                    if (self.conc.getLock(vi.id)) |li| {
+                        switch (li.kind) {
+                            .atomic => {
+                                try self.emitVarPrefix(vi.id);
+                                try self.writeRaw(".load()");
+                                return;
+                            },
+                            .mutex, .rwlock => {
+                                try self.emitVarPrefix(vi.id);
+                                try self.writeRaw(".data");
+                                return;
+                            },
+                            .none => {},
+                        }
+                    }
+
                     const is_moved_here = self.mvs.moved_exprs.contains(expr);
                     if (is_moved_here and self.mvs.ever_moved_vars.contains(vi.id)) {
-                        try self.writeFmt("blk_m_{d}: {{ v_{d}_moved = true; break :blk_m_{d} v_{d}; }}", .{ self.nextTmp(), vi.id, self.tmp_counter, vi.id });
+                        const t = self.nextTmp();
+                        try self.writeFmt("blk_m_{d}: {{ v_{d}_moved = true; break :blk_m_{d} v_{d}; }}", .{ t, vi.id, t, vi.id });
                         return;
                     }
                     if (self.isPtrVar(vi)) {
-                        try self.writeFmt("v_{d}.*", .{vi.id});
+                        try self.emitVarPrefix(vi.id);
+                        try self.writeRaw(".*");
                     } else {
-                        try self.writeFmt("v_{d}", .{vi.id});
+                        try self.emitVarPrefix(vi.id);
+                        if (self.parallel_ctx_vars != null and self.parallel_ctx_vars.?.contains(vi.id)) {
+                            try self.writeRaw(".*");
+                        }
                     }
                 }
             },
             .struct_init => |si| {
+                // Machine state struct init: `Machine::State { field: val }`
+                if (self.typed.machine_inits.get(expr)) |mi| {
+                    const mdef = self.typed.registry.machines.items[mi.machine_id.?];
+                    const st = mdef.states[mi.variant_index];
+                    try self.writeFmt("St_{s}{{ .v_{s} = .{{ ", .{ mdef.name, st.name });
+                    for (st.payload_field_names, 0..) |fnm, idx| {
+                        if (idx > 0) try self.writeRaw(", ");
+                        try self.writeFmt(".{s} = ", .{fnm});
+                        for (si.fields) |fi| {
+                            if (std.mem.eql(u8, fi.name, fnm)) {
+                                try self.emitExpr(fi.value, true);
+                                break;
+                            }
+                        }
+                    }
+                    try self.writeRaw(" } }");
+                    return;
+                }
+
                 const sname = si.path[si.path.len - 1];
                 const sid = self.typed.registry.struct_by_name.get(sname) orelse return;
                 const sdef = self.typed.registry.structs.items[sid];
@@ -792,7 +1394,6 @@ pub const ZigCodegen = struct {
                 }
             },
             .field_access => |fa| {
-                const obj_ty = self.typed.getExprType(fa.object);
                 const field_ty = self.typed.getExprType(expr);
                 if (is_owned_dest and self.typed.registry.isHeapBacked(field_ty)) {
                     try self.writeRaw("rt.cloneAny(");
@@ -801,7 +1402,6 @@ pub const ZigCodegen = struct {
                     try self.emitExpr(fa.object, false);
                     try self.writeFmt(".{s})", .{fa.field});
                 } else {
-                    _ = obj_ty;
                     try self.emitExpr(fa.object, false);
                     try self.writeFmt(".{s}", .{fa.field});
                 }
@@ -845,12 +1445,22 @@ pub const ZigCodegen = struct {
                     try self.writeFmt("; {s} __sr_{d} = ", .{ if (r_temp) "var" else "const", tmp });
                     try self.emitExpr(b.right, r_temp);
                     if (r_temp) try self.writeFmt("; defer __sr_{d}.deinit()", .{tmp});
-                    try self.writeFmt("; break :blk_s_{d} rt.SaintString.concat(__sl_{d}, __sr_{d}); }}", .{ tmp, tmp, tmp });
+                    const concat_fn = if (self.in_react) "rt.SaintString.concatScratch" else "rt.SaintString.concat";
+                    try self.writeFmt("; break :blk_s_{d} {s}(__sl_{d}, __sr_{d}); }}", .{ tmp, concat_fn, tmp, tmp });
                     return;
                 }
                 if ((b.op == .eq or b.op == .neq) and lt.* == .string_t) {
                     if (b.op == .neq) try self.writeRaw("!");
                     try self.writeRaw("rt.SaintString.eql(");
+                    try self.emitExpr(b.left, false);
+                    try self.writeRaw(", ");
+                    try self.emitExpr(b.right, false);
+                    try self.writeRaw(")");
+                    return;
+                }
+                if ((b.op == .eq or b.op == .neq) and lt.* == .handle_t) {
+                    if (b.op == .neq) try self.writeRaw("!");
+                    try self.writeRaw("rt.SaintHandle.eql(");
                     try self.emitExpr(b.left, false);
                     try self.writeRaw(", ");
                     try self.emitExpr(b.right, false);
@@ -878,9 +1488,7 @@ pub const ZigCodegen = struct {
                 try self.emitExpr(b.right, false);
                 try self.writeRaw(")");
             },
-            .call => |c| {
-                try self.emitCall(expr, c.callee, c.args);
-            },
+            .call => |c| try self.emitCall(expr, c.callee, c.args),
         }
     }
 
@@ -906,7 +1514,6 @@ pub const ZigCodegen = struct {
             },
             .builtin_cmd => {
                 try self.writeRaw("rt.SaintCmd.init(");
-                // prog
                 if (self.isBorrowedPlace(args[0].expr)) {
                     try self.emitExpr(args[0].expr, false);
                     try self.writeRaw(".clone()");
@@ -914,7 +1521,6 @@ pub const ZigCodegen = struct {
                     try self.emitExpr(args[0].expr, true);
                 }
                 try self.writeRaw(", ");
-                // args list
                 if (self.isBorrowedPlace(args[1].expr)) {
                     try self.emitExpr(args[1].expr, false);
                     try self.writeRaw(".clone()");
@@ -943,8 +1549,24 @@ pub const ZigCodegen = struct {
                 if (c_temp) try self.writeFmt("; defer __fc_{d}.deinit()", .{tmp});
                 try self.writeFmt("; break :blk_fw_{d} rt.SaintFile.write_text(__fp_{d}, __fc_{d}); }}", .{ tmp, tmp, tmp });
             },
-            .builtin_type_default => |ty| {
-                try self.emitDefaultForType(ty);
+            .builtin_file_open => {
+                const tmp = self.nextTmp();
+                const is_temp = !self.isBorrowedPlace(args[0].expr);
+                try self.writeFmt("blk_fo_{d}: {{ {s} __fp_{d} = ", .{ tmp, if (is_temp) "var" else "const", tmp });
+                try self.emitExpr(args[0].expr, is_temp);
+                if (is_temp) try self.writeFmt("; defer __fp_{d}.deinit()", .{tmp});
+                try self.writeFmt("; break :blk_fo_{d} rt.SaintFile.open(__fp_{d}); }}", .{ tmp, tmp });
+            },
+            .builtin_type_default => |ty| try self.emitDefaultForType(ty),
+            .builtin_container_new => |ty| {
+                try self.emitType(ty);
+                try self.writeRaw(".init()");
+            },
+            .builtin_atomic_new => |ty| {
+                try self.emitType(ty);
+                try self.writeRaw(".init(");
+                try self.emitExpr(args[0].expr, false);
+                try self.writeRaw(")");
             },
             .option_some => {
                 try self.writeRaw(".{ .some = ");
@@ -995,12 +1617,8 @@ pub const ZigCodegen = struct {
                                 try self.writeRaw(")");
                             }
                         },
-                        .inout => {
-                            try self.emitLvaluePtr(arg.expr);
-                        },
-                        .move => {
-                            try self.emitExpr(arg.expr, true);
-                        },
+                        .inout => try self.emitLvaluePtr(arg.expr),
+                        .move => try self.emitExpr(arg.expr, true),
                     }
                 }
                 try self.writeRaw(")");
@@ -1008,35 +1626,23 @@ pub const ZigCodegen = struct {
             .method => |mk| {
                 const recv = callee.kind.field_access.object;
                 switch (mk) {
-                    .list_push => {
-                        try self.writeRaw("(");
-                        try self.emitLvaluePtr(recv);
-                        try self.writeRaw(").push(");
-                        try self.emitExpr(args[0].expr, true);
-                        try self.writeRaw(")");
-                    },
-                    .list_len => {
+                    .list_push => try self.emitMutMethod1(recv, "push", args[0].expr, true),
+                    .list_len, .map_len, .set_len, .slot_map_len, .linked_list_len, .ring_buffer_len, .string_len => {
                         try self.emitExpr(recv, false);
                         try self.writeRaw(".len()");
                     },
-                    .list_resize => {
-                        try self.writeRaw("(");
-                        try self.emitLvaluePtr(recv);
-                        try self.writeRaw(").resize(");
-                        try self.emitExpr(args[0].expr, false);
-                        try self.writeRaw(")");
-                    },
-                    .list_clone, .string_clone, .value_clone => {
+                    .list_resize => try self.emitMutMethod1(recv, "resize", args[0].expr, false),
+                    .list_clone, .string_clone, .value_clone, .map_clone, .set_clone, .slot_map_clone, .graph_clone, .tree_clone, .linked_list_clone => {
                         try self.emitExpr(recv, false);
                         try self.writeRaw(".clone()");
                     },
-                    .string_len => {
+                    .string_to_owned, .list_to_owned => {
                         try self.emitExpr(recv, false);
-                        try self.writeRaw(".len()");
+                        try self.writeRaw(".to_owned()");
                     },
                     .string_trim => {
                         try self.emitExpr(recv, false);
-                        try self.writeRaw(".trim()");
+                        try self.writeRaw(if (self.in_react) ".trimScratch()" else ".trim()");
                     },
                     .cmd_pipe => {
                         const tmp = self.nextTmp();
@@ -1052,19 +1658,211 @@ pub const ZigCodegen = struct {
                         try self.emitExpr(recv, true);
                         try self.writeFmt("; break :blk_co_{d} __c_{d}.output(); }}", .{ tmp, tmp });
                     },
+                    .cmd_spawn => {
+                        const tmp = self.nextTmp();
+                        try self.writeFmt("blk_cs_{d}: {{ var __c_{d} = ", .{ tmp, tmp });
+                        try self.emitExpr(recv, true);
+                        try self.writeFmt("; break :blk_cs_{d} __c_{d}.spawn(); }}", .{ tmp, tmp });
+                    },
+                    .file_read_text => {
+                        try self.emitExpr(recv, false);
+                        try self.writeRaw(".read_text()");
+                    },
+                    .file_write_text => {
+                        try self.emitExpr(recv, false);
+                        try self.writeRaw(".write_text(");
+                        try self.emitExpr(args[0].expr, false);
+                        try self.writeRaw(")");
+                    },
+                    .file_close => {
+                        try self.emitConsumingMethod0(recv, "close");
+                    },
+                    .process_wait => {
+                        try self.emitConsumingMethod0(recv, "wait");
+                    },
+                    .map_insert => {
+                        try self.writeRaw("(");
+                        try self.emitLvaluePtr(recv);
+                        try self.writeRaw(").insert(");
+                        try self.emitExpr(args[0].expr, true);
+                        try self.writeRaw(", ");
+                        try self.emitExpr(args[1].expr, true);
+                        try self.writeRaw(")");
+                    },
+                    .map_get => {
+                        try self.emitExpr(recv, false);
+                        try self.writeRaw(".get(");
+                        try self.emitExpr(args[0].expr, false);
+                        try self.writeRaw(")");
+                    },
+                    .map_contains, .set_contains => {
+                        try self.emitExpr(recv, false);
+                        try self.writeRaw(".contains(");
+                        try self.emitExpr(args[0].expr, false);
+                        try self.writeRaw(")");
+                    },
+                    .map_remove, .set_remove, .slot_map_remove, .tree_remove, .linked_list_remove => {
+                        try self.emitMutMethod1(recv, "remove", args[0].expr, false);
+                    },
+                    .set_insert, .slot_map_insert => {
+                        try self.emitMutMethod1(recv, "insert", args[0].expr, true);
+                    },
+                    .slot_map_get, .graph_get, .tree_get, .linked_list_get => {
+                        try self.emitExpr(recv, false);
+                        try self.writeRaw(".get(");
+                        try self.emitExpr(args[0].expr, false);
+                        try self.writeRaw(")");
+                    },
+                    .graph_add_node => try self.emitMutMethod1(recv, "add_node", args[0].expr, true),
+                    .graph_add_edge => {
+                        try self.writeRaw("(");
+                        try self.emitLvaluePtr(recv);
+                        try self.writeRaw(").add_edge(");
+                        try self.emitExpr(args[0].expr, false);
+                        try self.writeRaw(", ");
+                        try self.emitExpr(args[1].expr, false);
+                        try self.writeRaw(", ");
+                        try self.emitExpr(args[2].expr, true);
+                        try self.writeRaw(")");
+                    },
+                    .graph_remove_node => try self.emitMutMethod1(recv, "remove_node", args[0].expr, false),
+                    .graph_neighbors => {
+                        try self.emitExpr(recv, false);
+                        try self.writeRaw(".neighbors(");
+                        try self.emitExpr(args[0].expr, false);
+                        try self.writeRaw(")");
+                    },
+                    .graph_node_count => {
+                        try self.emitExpr(recv, false);
+                        try self.writeRaw(".node_count()");
+                    },
+                    .tree_add_root => try self.emitMutMethod1(recv, "add_root", args[0].expr, true),
+                    .tree_add_child => {
+                        try self.writeRaw("(");
+                        try self.emitLvaluePtr(recv);
+                        try self.writeRaw(").add_child(");
+                        try self.emitExpr(args[0].expr, false);
+                        try self.writeRaw(", ");
+                        try self.emitExpr(args[1].expr, true);
+                        try self.writeRaw(")");
+                    },
+                    .tree_parent => {
+                        try self.emitExpr(recv, false);
+                        try self.writeRaw(".parent(");
+                        try self.emitExpr(args[0].expr, false);
+                        try self.writeRaw(")");
+                    },
+                    .tree_children => {
+                        try self.emitExpr(recv, false);
+                        try self.writeRaw(".children(");
+                        try self.emitExpr(args[0].expr, false);
+                        try self.writeRaw(")");
+                    },
+                    .linked_list_push_back => try self.emitMutMethod1(recv, "push_back", args[0].expr, true),
+                    .linked_list_push_front => try self.emitMutMethod1(recv, "push_front", args[0].expr, true),
+                    .linked_list_pop_front => {
+                        try self.writeRaw("(");
+                        try self.emitLvaluePtr(recv);
+                        try self.writeRaw(").pop_front()");
+                    },
+                    .linked_list_pop_back => {
+                        try self.writeRaw("(");
+                        try self.emitLvaluePtr(recv);
+                        try self.writeRaw(").pop_back()");
+                    },
+                    .ring_buffer_push => try self.emitMutMethod1(recv, "push", args[0].expr, true),
+                    .ring_buffer_pop => {
+                        try self.writeRaw("(");
+                        try self.emitLvaluePtr(recv);
+                        try self.writeRaw(").pop()");
+                    },
+                    .ring_buffer_is_empty => {
+                        try self.emitExpr(recv, false);
+                        try self.writeRaw(".is_empty()");
+                    },
+                    .ring_buffer_is_full => {
+                        try self.emitExpr(recv, false);
+                        try self.writeRaw(".is_full()");
+                    },
+                    .channel_send => try self.emitMutMethod1(recv, "send", args[0].expr, true),
+                    .channel_recv => {
+                        try self.writeRaw("(");
+                        try self.emitLvaluePtr(recv);
+                        try self.writeRaw(").recv()");
+                    },
+                    .channel_try_recv => {
+                        try self.writeRaw("(");
+                        try self.emitLvaluePtr(recv);
+                        try self.writeRaw(").try_recv()");
+                    },
+                    .channel_close => {
+                        try self.writeRaw("(");
+                        try self.emitLvaluePtr(recv);
+                        try self.writeRaw(").close()");
+                    },
+                    .atomic_load => {
+                        try self.emitExpr(recv, false);
+                        try self.writeRaw(".load()");
+                    },
+                    .atomic_store => try self.emitMutMethod1(recv, "store", args[0].expr, false),
+                    .atomic_fetch_add => try self.emitMutMethod1(recv, "fetch_add", args[0].expr, false),
                 }
             },
         }
+    }
+
+    fn emitMutMethod1(self: *ZigCodegen, recv: *const ast.Expr, name: []const u8, arg: *const ast.Expr, owned: bool) !void {
+        try self.writeRaw("(");
+        try self.emitLvaluePtr(recv);
+        try self.writeFmt(").{s}(", .{name});
+        try self.emitExpr(arg, owned);
+        try self.writeRaw(")");
+    }
+
+    fn emitConsumingMethod0(self: *ZigCodegen, recv: *const ast.Expr, name: []const u8) !void {
+        if (recv.kind == .path) {
+            if (self.typed.ident_refs.get(recv)) |vi| {
+                if (self.mvs.ever_moved_vars.contains(vi.id)) {
+                    const t = self.nextTmp();
+                    try self.writeFmt("blk_cm_{d}: {{ v_{d}_moved = true; break :blk_cm_{d} (&v_{d}).{s}(); }}", .{ t, vi.id, t, vi.id, name });
+                    return;
+                }
+            }
+        }
+        try self.writeRaw("(");
+        try self.emitLvaluePtr(recv);
+        try self.writeFmt(").{s}()", .{name});
+    }
+
+    fn emitVarPrefix(self: *ZigCodegen, vid: VarId) !void {
+        if (self.parallel_ctx_vars) |set| {
+            if (set.contains(vid)) {
+                try self.writeFmt("ctx.v_{d}", .{vid});
+                return;
+            }
+        }
+        try self.writeFmt("v_{d}", .{vid});
     }
 
     fn emitLvalue(self: *ZigCodegen, expr: *const ast.Expr) anyerror!void {
         switch (expr.kind) {
             .path => {
                 if (self.typed.ident_refs.get(expr)) |vi| {
+                    if (self.conc.getLock(vi.id)) |li| {
+                        if (li.kind == .mutex or li.kind == .rwlock) {
+                            try self.emitVarPrefix(vi.id);
+                            try self.writeRaw(".data");
+                            return;
+                        }
+                    }
                     if (self.isPtrVar(vi)) {
-                        try self.writeFmt("v_{d}.*", .{vi.id});
+                        try self.emitVarPrefix(vi.id);
+                        try self.writeRaw(".*");
                     } else {
-                        try self.writeFmt("v_{d}", .{vi.id});
+                        try self.emitVarPrefix(vi.id);
+                        if (self.parallel_ctx_vars != null and self.parallel_ctx_vars.?.contains(vi.id)) {
+                            try self.writeRaw(".*");
+                        }
                     }
                 }
             },
@@ -1087,8 +1885,16 @@ pub const ZigCodegen = struct {
         switch (expr.kind) {
             .path => {
                 if (self.typed.ident_refs.get(expr)) |vi| {
-                    if (self.isPtrVar(vi)) {
-                        try self.writeFmt("v_{d}", .{vi.id});
+                    if (self.conc.getLock(vi.id)) |li| {
+                        if (li.kind == .mutex or li.kind == .rwlock) {
+                            try self.writeRaw("&");
+                            try self.emitVarPrefix(vi.id);
+                            try self.writeRaw(".data");
+                            return;
+                        }
+                    }
+                    if (self.isPtrVar(vi) or (self.parallel_ctx_vars != null and self.parallel_ctx_vars.?.contains(vi.id))) {
+                        try self.emitVarPrefix(vi.id);
                     } else {
                         try self.writeFmt("&v_{d}", .{vi.id});
                     }
@@ -1122,10 +1928,16 @@ pub const ZigCodegen = struct {
             .char_t => try self.writeRaw("u8"),
             .string_t => try self.writeRaw("rt.SaintString"),
             .int_t => |k| try self.writeRaw(k.zigName()),
+            .range_int_t => try self.writeRaw("i64"),
             .float_t => |k| try self.writeRaw(k.zigName()),
             .file_t => try self.writeRaw("rt.SaintFile"),
             .cmd_t => try self.writeRaw("rt.SaintCmd"),
             .cmd_output_t => try self.writeRaw("rt.SaintCmdOutput"),
+            .handle_t => try self.writeRaw("rt.SaintHandle"),
+            .typestate_t => |ts| switch (ts.kind) {
+                .file => try self.writeRaw("rt.SaintOpenFile"),
+                .process => try self.writeRaw("rt.SaintProcess"),
+            },
             .error_t => try self.writeRaw("void"),
             .list_t => |inner| {
                 try self.writeRaw("rt.SaintList(");
@@ -1144,12 +1956,58 @@ pub const ZigCodegen = struct {
                 try self.emitType(r.err);
                 try self.writeRaw(")");
             },
-            .struct_t => |id| {
-                try self.writeFmt("St_{s}", .{self.typed.registry.structs.items[id].name});
+            .map_t => |m| {
+                try self.writeRaw("rt.SaintMap(");
+                try self.emitType(m.key);
+                try self.writeRaw(", ");
+                try self.emitType(m.val);
+                try self.writeRaw(")");
             },
-            .enum_t => |id| {
-                try self.writeFmt("St_{s}", .{self.typed.registry.enums.items[id].name});
+            .set_t => |s| {
+                try self.writeRaw("rt.SaintSet(");
+                try self.emitType(s);
+                try self.writeRaw(")");
             },
+            .slot_map_t => |s| {
+                try self.writeRaw("rt.SaintSlotMap(");
+                try self.emitType(s);
+                try self.writeRaw(")");
+            },
+            .graph_t => |g| {
+                try self.writeRaw("rt.SaintGraph(");
+                try self.emitType(g.node);
+                try self.writeRaw(", ");
+                try self.emitType(g.edge);
+                try self.writeRaw(")");
+            },
+            .tree_t => |t| {
+                try self.writeRaw("rt.SaintTree(");
+                try self.emitType(t);
+                try self.writeRaw(")");
+            },
+            .linked_list_t => |l| {
+                try self.writeRaw("rt.SaintLinkedList(");
+                try self.emitType(l);
+                try self.writeRaw(")");
+            },
+            .ring_buffer_t => |rb| {
+                try self.writeRaw("rt.SaintRingBuffer(");
+                try self.emitType(rb.elem);
+                try self.writeFmt(", {d})", .{rb.cap});
+            },
+            .channel_t => |c| {
+                try self.writeRaw("rt.SaintChannel(");
+                try self.emitType(c);
+                try self.writeRaw(")");
+            },
+            .atomic_t => |at| {
+                try self.writeRaw("rt.SaintAtomic(");
+                try self.emitType(at);
+                try self.writeRaw(")");
+            },
+            .struct_t => |id| try self.writeFmt("St_{s}", .{self.typed.registry.structs.items[id].name}),
+            .enum_t => |id| try self.writeFmt("St_{s}", .{self.typed.registry.enums.items[id].name}),
+            .machine_t => |id| try self.writeFmt("St_{s}", .{self.typed.registry.machines.items[id].name}),
         }
     }
 
@@ -1225,7 +2083,6 @@ pub const ZigCodegen = struct {
     }
 };
 
-/// Writes `.saint-cache/saint_rt.zig` and `.saint-cache/main.zig`, then invokes `zig build-exe`.
 pub fn buildExecutable(allocator: std.mem.Allocator, io: std.Io, zig_source: []const u8, opts: BuildOptions) !u8 {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, opts.cache_dir);

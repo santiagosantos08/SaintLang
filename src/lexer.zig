@@ -197,7 +197,13 @@ pub const Lexer = struct {
             '[' => self.makeToken(.lbracket, start_pos, start_line, start_col),
             ']' => self.makeToken(.rbracket, start_pos, start_line, start_col),
             ',' => self.makeToken(.comma, start_pos, start_line, start_col),
-            '.' => self.makeToken(.dot, start_pos, start_line, start_col),
+            '.' => blk: {
+                if (self.peek() == '.') {
+                    _ = self.advance();
+                    break :blk self.makeToken(.dot_dot, start_pos, start_line, start_col);
+                }
+                break :blk self.makeToken(.dot, start_pos, start_line, start_col);
+            },
             ';' => self.makeToken(.semicolon, start_pos, start_line, start_col),
             '?' => self.makeToken(.question, start_pos, start_line, start_col),
             '@' => self.makeToken(.at, start_pos, start_line, start_col),
@@ -408,7 +414,7 @@ test "lexer ASI and nested comments" {
         \\// line comment
         \\/* outer /* inner */ still outer */
         \\let x = 10_000
-        \\parallel
+        \\view
     ;
     const fid = try diags.addFile("test.st", src);
     var lexer = Lexer.init(gpa, fid, src, &diags);
@@ -422,6 +428,6 @@ test "lexer ASI and nested comments" {
     try std.testing.expectEqual(Token.Kind.int_lit, toks[3].kind);
     try std.testing.expectEqual(Token.Kind.semicolon, toks[4].kind);
     try std.testing.expect(toks[4].is_virtual);
-    try std.testing.expectEqual(Token.Kind.kw_parallel, toks[5].kind);
+    try std.testing.expectEqual(Token.Kind.kw_view, toks[5].kind);
     try std.testing.expect(Token.isReservedFuture(toks[5].kind));
 }

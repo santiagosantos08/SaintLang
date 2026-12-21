@@ -14,6 +14,7 @@ pub const ImportDecl = struct {
 
 pub const TopDecl = struct {
     is_pub: bool,
+    attr: ?[]const u8 = null,
     kind: Kind,
     span: Span,
 
@@ -21,6 +22,8 @@ pub const TopDecl = struct {
         fn_decl: FnDecl,
         struct_decl: StructDecl,
         enum_decl: EnumDecl,
+        machine_decl: MachineDecl,
+        comptime_assert: *Expr,
     };
 };
 
@@ -58,6 +61,19 @@ pub const VariantDecl = struct {
     };
 };
 
+pub const MachineTransition = struct {
+    from_state: []const u8,
+    to_state: []const u8,
+    span: Span,
+};
+
+pub const MachineDecl = struct {
+    name: []const u8,
+    states: []const VariantDecl,
+    transitions: []const MachineTransition,
+    span: Span,
+};
+
 pub const ParamMode = enum {
     let,
     inout,
@@ -76,13 +92,23 @@ pub const FnDecl = struct {
     generic_params: []const []const u8,
     params: []const Param,
     return_type: ?*TypeExpr,
+    requires_clauses: []const *Expr = &.{},
     body: Block,
     span: Span,
 };
 
+pub const TypeArg = union(enum) {
+    type_expr: *TypeExpr,
+    int_const: i64,
+    int_range: struct {
+        min: i64,
+        max: i64,
+    },
+};
+
 pub const TypeExpr = struct {
     path: []const []const u8,
-    type_args: []const *TypeExpr,
+    type_args: []const TypeArg,
     span: Span,
 };
 
@@ -101,6 +127,7 @@ pub const AssignOp = enum {
 
 pub const Stmt = struct {
     kind: Kind,
+    attr: ?[]const u8 = null, // e.g. @runtime_check, @warn_lock
     span: Span,
 
     pub const Kind = union(enum) {
@@ -112,6 +139,16 @@ pub const Stmt = struct {
         match_stmt: MatchStmt,
         assign_stmt: AssignStmt,
         expr_stmt: *Expr,
+        comptime_assert: *Expr,
+        parallel_block: Block,
+        parallel_for: ForStmt,
+        sync_stmt: SyncKind,
+        react_block: Block,
+    };
+
+    pub const SyncKind = enum {
+        non_blocking, // sync
+        blocking, // sync_wait
     };
 
     pub const VarDecl = struct {
@@ -226,6 +263,7 @@ pub const FieldInit = struct {
 
 pub const Expr = struct {
     kind: Kind,
+    attr: ?[]const u8 = null, // e.g., @runtime_check
     span: Span,
 
     pub const Kind = union(enum) {
@@ -253,6 +291,7 @@ pub const Expr = struct {
             index: *Expr,
         },
         try_expr: *Expr,
+        bg_expr: *Expr,
         unary: struct {
             op: UnaryOp,
             operand: *Expr,

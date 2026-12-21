@@ -40,17 +40,21 @@ pub const Token = struct {
         kw_ok,
         kw_err,
 
-        // Future milestone reserved keywords (M2-M4)
+        // M2 active keywords
         kw_parallel,
         kw_bg,
         kw_sync,
         kw_sync_wait,
-        kw_view,
-        kw_window,
+        kw_react,
         kw_machine,
         kw_transitions,
         kw_requires,
         kw_comptime,
+        kw_assert,
+
+        // Future milestone reserved keywords (M3-M4)
+        kw_view,
+        kw_window,
         kw_extern,
         kw_unsafe,
         kw_key,
@@ -65,6 +69,7 @@ pub const Token = struct {
         rbracket, // ]
         comma, // ,
         dot, // .
+        dot_dot, // ..
         colon, // :
         colon_colon, // ::
         semicolon, // ;
@@ -101,16 +106,8 @@ pub const Token = struct {
 
     pub fn isReservedFuture(kind: Kind) bool {
         return switch (kind) {
-            .kw_parallel,
-            .kw_bg,
-            .kw_sync,
-            .kw_sync_wait,
             .kw_view,
             .kw_window,
-            .kw_machine,
-            .kw_transitions,
-            .kw_requires,
-            .kw_comptime,
             .kw_extern,
             .kw_unsafe,
             .kw_key,
@@ -168,17 +165,21 @@ pub const keywords = std.StaticStringMap(Token.Kind).initComptime(.{
     .{ "Ok", .kw_ok },
     .{ "Err", .kw_err },
 
-    // Reserved for M2-M4
+    // M2 active keywords
     .{ "parallel", .kw_parallel },
     .{ "bg", .kw_bg },
     .{ "sync", .kw_sync },
     .{ "sync_wait", .kw_sync_wait },
-    .{ "view", .kw_view },
-    .{ "window", .kw_window },
+    .{ "react", .kw_react },
     .{ "machine", .kw_machine },
     .{ "transitions", .kw_transitions },
     .{ "requires", .kw_requires },
     .{ "comptime", .kw_comptime },
+    .{ "assert", .kw_assert },
+
+    // Reserved for M3-M4
+    .{ "view", .kw_view },
+    .{ "window", .kw_window },
     .{ "extern", .kw_extern },
     .{ "unsafe", .kw_unsafe },
     .{ "key", .kw_key },

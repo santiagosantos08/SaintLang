@@ -1,69 +1,99 @@
 const std = @import("std");
 const span_mod = @import("span.zig");
 const Diagnostics = span_mod.Diagnostics;
-const Lexer = @import("lexer.zig").Lexer;
-const Parser = @import("parser.zig").Parser;
+const ModuleLoader = @import("modules.zig").ModuleLoader;
 const Checker = @import("checker.zig").Checker;
 const CheckerOptions = @import("checker.zig").CheckerOptions;
 const MvsChecker = @import("mvs.zig").MvsChecker;
+const ConcurrencyAnalyzer = @import("concurrency.zig").ConcurrencyAnalyzer;
+const ConcurrencyOptions = @import("concurrency.zig").ConcurrencyOptions;
+const ReactivityAnalyzer = @import("reactivity.zig").ReactivityAnalyzer;
+const DcePass = @import("dce.zig").DcePass;
 const codegen = @import("codegen_zig.zig");
+
+pub const CompileOptions = struct {
+    warn_implicit_default: bool = false,
+    warn_auto_lock: bool = false,
+};
 
 pub const CompileResult = struct {
     ok: bool,
     zig_source: ?[]const u8 = null,
 };
 
-/// Runs the full SaintLang M1 frontend + safety + Zig codegen pipeline in memory:
-/// Lexer -> Parser -> AST -> Type Checker -> MVS Safety Checker -> Zig Codegen
-/// (DCE pass slots cleanly between MVS and Codegen in M4.)
-pub fn compileSource(
+/// Full SaintLang M2 compilation pipeline:
+/// ModuleLoader (Lexer + Parser + Import/Cycle check)
+///   -> Type Checker (Visibility, Contracts, Machines, Typestate, Exhaustiveness)
+///   -> MVS Safety Checker (Moves, Exclusivity, Typestate Consumption, Scratch Escape)
+///   -> Concurrency Analyzer (Static Lock Inference + Global Lock Ordering + -Wauto-lock)
+///   -> Reactivity Analyzer (Static Reactive Dependency Graph)
+///   -> Reachability DCE Pass (from main())
+///   -> Zig Codegen
+pub fn compileSourceWithIo(
     gpa: std.mem.Allocator,
+    io: ?std.Io,
     path: []const u8,
     source: []const u8,
     diags: *Diagnostics,
-    options: CheckerOptions,
+    options: CompileOptions,
 ) !CompileResult {
-    const file_id = try diags.addFile(path, source);
-
-    // Phase 1: Lexer
-    var lexer = Lexer.init(gpa, file_id, source, diags);
-    const tokens = try lexer.tokenize();
-    defer gpa.free(tokens);
-    if (diags.hasErrors()) return .{ .ok = false };
-
-    // Arena for AST, TypedProgram/HIR, and MVS analysis
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Phase 2: Parser -> AST
-    var parser = Parser.init(a, tokens, diags);
-    const program = try parser.parseProgram();
+    // Phase 1 & 2: Multi-file Module Loading (Lexer + Parser + Circular Import Detection)
+    var loader = ModuleLoader.init(gpa, a, io, diags, path);
+    const loaded = try loader.loadEntry(path, source);
     if (diags.hasErrors()) return .{ .ok = false };
 
-    // Phase 3: Type Checker + Exhaustive Match Checker
-    var checker = try Checker.init(a, diags, options);
+    // Phase 3: Type Checker + Visibility + Contracts + State Machines + Exhaustiveness
+    var checker = try Checker.init(a, diags, .{
+        .warn_implicit_default = options.warn_implicit_default,
+    });
     defer checker.deinit();
-    try checker.check(&program);
+    try checker.checkLoaded(&loaded);
     if (diags.hasErrors()) return .{ .ok = false };
 
-    // Phase 4: MVS Move Tracking + Call-Site Exclusivity Checker
+    // Phase 4: MVS Move Tracking + Exclusivity + Typestate Consumption + Scratch Escape
     var mvs_checker = MvsChecker.init(a, diags, &checker.typed);
-    const mvs_res = try mvs_checker.check(&program);
+    const mvs_res = try mvs_checker.checkLoaded(&loaded);
     if (diags.hasErrors()) return .{ .ok = false };
 
-    // Phase 5: (Future M4 Whole-Program DCE hook goes here)
+    // Phase 5: Static Concurrency Analysis & Lock Inference
+    var conc = ConcurrencyAnalyzer.init(a, diags, &checker.typed, .{
+        .warn_auto_lock = options.warn_auto_lock,
+    });
+    const conc_res = try conc.analyzeLoaded(&loaded);
+    if (diags.hasErrors()) return .{ .ok = false };
 
-    // Phase 6: Zig Codegen
-    var gen = codegen.ZigCodegen.init(gpa, &checker.typed, &mvs_res);
+    // Phase 6: Static Reactivity Dependency Graph
+    var react = ReactivityAnalyzer.init(a, &checker.typed);
+    const react_res = try react.analyzeLoaded(&loaded);
+
+    // Phase 7: Whole-Program Reachability DCE from main()
+    var dce = DcePass.init(a, &checker.typed);
+    const reach = try dce.run(&loaded);
+
+    // Phase 8: Zig Codegen
+    var gen = codegen.ZigCodegen.init(gpa, &checker.typed, &mvs_res, &conc_res, &react_res, &reach);
     defer gen.deinit();
-    const generated = try gen.generate(&program);
+    const generated = try gen.generateLoaded(&loaded);
     const owned = try gpa.dupe(u8, generated);
 
     return .{
         .ok = true,
         .zig_source = owned,
     };
+}
+
+pub fn compileSource(
+    gpa: std.mem.Allocator,
+    path: []const u8,
+    source: []const u8,
+    diags: *Diagnostics,
+    options: CompileOptions,
+) !CompileResult {
+    return compileSourceWithIo(gpa, null, path, source, diags, options);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -83,7 +113,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V")) {
-        std.debug.print("saint 0.1.0 (Milestone 1)\n", .{});
+        std.debug.print("saint 0.2.0 (Milestone 2)\n", .{});
         return;
     }
 
@@ -102,6 +132,7 @@ pub fn main(init: std.process.Init) !void {
     var target: ?[]const u8 = null;
     var release = false;
     var warn_implicit_default = false;
+    var warn_auto_lock = false;
 
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
@@ -110,6 +141,8 @@ pub fn main(init: std.process.Init) !void {
             release = true;
         } else if (std.mem.eql(u8, a, "-Wimplicit-default")) {
             warn_implicit_default = true;
+        } else if (std.mem.eql(u8, a, "-Wauto-lock")) {
+            warn_auto_lock = true;
         } else if (std.mem.eql(u8, a, "-o") and i + 1 < args.len) {
             i += 1;
             output_path = args[i];
@@ -139,8 +172,9 @@ pub fn main(init: std.process.Init) !void {
     var diags = Diagnostics.init(gpa);
     defer diags.deinit();
 
-    const res = try compileSource(gpa, file_path, source, &diags, .{
+    const res = try compileSourceWithIo(gpa, io, file_path, source, &diags, .{
         .warn_implicit_default = warn_implicit_default,
+        .warn_auto_lock = warn_auto_lock,
     });
     diags.printAll();
 
@@ -200,17 +234,20 @@ fn deriveOutputName(allocator: std.mem.Allocator, input: []const u8) ![]const u8
 
 fn printUsage() void {
     std.debug.print(
-        \\SaintLang Compiler (saint v0.1.0 - Milestone 1)
+        \\SaintLang Compiler (saint v0.2.0 - Milestone 2)
         \\
         \\Usage:
-        \\  saint run <file.st> [--release] [-Wimplicit-default]
-        \\  saint build <file.st> [-o <out>] [--release] [--target <triple>] [-Wimplicit-default]
-        \\  saint check <file.st> [-Wimplicit-default]
+        \\  saint run <file.st> [--release] [-Wimplicit-default] [-Wauto-lock]
+        \\  saint build <file.st> [-o <out>] [--release] [--target <triple>] [-Wimplicit-default] [-Wauto-lock]
+        \\  saint check <file.st> [-Wimplicit-default] [-Wauto-lock]
         \\
     , .{});
 }
 
-// Pull in unit tests from all compiler modules.
+// =============================================================================
+// Unit Tests (M1 + M2)
+// =============================================================================
+
 test {
     _ = @import("lexer.zig");
     _ = @import("parser.zig");
@@ -323,7 +360,7 @@ test "Reserved future keyword and -Wimplicit-default" {
         defer diags.deinit();
         const src =
             \\fn main() {
-            \\    let parallel = 1
+            \\    let view = 1
             \\}
         ;
         const res = try compileSource(gpa, "reserved.st", src, &diags, .{});
@@ -347,5 +384,83 @@ test "Reserved future keyword and -Wimplicit-default" {
         if (res.zig_source) |z| gpa.free(z);
         try std.testing.expect(res.ok);
         try std.testing.expect(diags.warning_count > 0);
+    }
+}
+
+test "M2: DCE strips unused functions and bg runtime when unused" {
+    const gpa = std.testing.allocator;
+    var diags = Diagnostics.init(gpa);
+    defer diags.deinit();
+
+    const src =
+        \\fn unused_helper() -> int { return 999 }
+        \\fn main() { print("slim") }
+    ;
+    const res = try compileSource(gpa, "dce.st", src, &diags, .{});
+    defer if (res.zig_source) |z| gpa.free(z);
+    try std.testing.expect(res.ok);
+    try std.testing.expect(std.mem.indexOf(u8, res.zig_source.?, "unused_helper") == null);
+    try std.testing.expect(std.mem.indexOf(u8, res.zig_source.?, "initBgRuntime") == null);
+}
+
+test "M2: -Wauto-lock warns on shared mutated struct in parallel" {
+    const gpa = std.testing.allocator;
+    var diags = Diagnostics.init(gpa);
+    defer diags.deinit();
+
+    const src =
+        \\struct Stats {
+        \\    total: int
+        \\}
+        \\fn main() {
+        \\    var stats = Stats { total: 0 }
+        \\    var nums: List<int> = [1, 2, 3]
+        \\    parallel for inout x in nums {
+        \\        stats.total += x
+        \\    }
+        \\    print(stats.total)
+        \\}
+    ;
+    const res = try compileSource(gpa, "autolock.st", src, &diags, .{ .warn_auto_lock = true });
+    defer if (res.zig_source) |z| gpa.free(z);
+    try std.testing.expect(res.ok);
+    try std.testing.expect(diags.warning_count > 0);
+}
+
+test "M2: Scratch arena escape check rejects escaping scratch string without .to_owned()" {
+    const gpa = std.testing.allocator;
+    {
+        var diags = Diagnostics.init(gpa);
+        defer diags.deinit();
+        const src =
+            \\fn main() {
+            \\    var saved = ""
+            \\    var name = "world"
+            \\    react {
+            \\        saved = "hello " + name
+            \\    }
+            \\    print(saved)
+            \\}
+        ;
+        const res = try compileSource(gpa, "escape_fail.st", src, &diags, .{});
+        if (res.zig_source) |z| gpa.free(z);
+        try std.testing.expect(!res.ok);
+    }
+    {
+        var diags = Diagnostics.init(gpa);
+        defer diags.deinit();
+        const src =
+            \\fn main() {
+            \\    var saved = ""
+            \\    var name = "world"
+            \\    react {
+            \\        saved = ("hello " + name).to_owned()
+            \\    }
+            \\    print(saved)
+            \\}
+        ;
+        const res = try compileSource(gpa, "escape_ok.st", src, &diags, .{});
+        if (res.zig_source) |z| gpa.free(z);
+        try std.testing.expect(res.ok);
     }
 }

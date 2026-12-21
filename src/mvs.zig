@@ -3,6 +3,8 @@ const span_mod = @import("span.zig");
 const Span = span_mod.Span;
 const Diagnostics = span_mod.Diagnostics;
 const ast = @import("ast.zig");
+const modules_mod = @import("modules.zig");
+const LoadedProgram = modules_mod.LoadedProgram;
 const types_mod = @import("types.zig");
 const VarId = types_mod.VarId;
 const checker_mod = @import("checker.zig");
@@ -33,11 +35,14 @@ pub const MvsResult = struct {
     moved_exprs: std.AutoHashMap(*const ast.Expr, VarId),
     /// Variables that are moved on at least one path (need a runtime `<var>_moved` flag).
     ever_moved_vars: std.AutoHashMap(VarId, void),
+    /// Variables allocated on the frame scratch arena (inside `react` blocks).
+    scratch_vars: std.AutoHashMap(VarId, void),
 
     pub fn init(arena: std.mem.Allocator) MvsResult {
         return .{
             .moved_exprs = std.AutoHashMap(*const ast.Expr, VarId).init(arena),
             .ever_moved_vars = std.AutoHashMap(VarId, void).init(arena),
+            .scratch_vars = std.AutoHashMap(VarId, void).init(arena),
         };
     }
 };
@@ -48,6 +53,10 @@ pub const MvsChecker = struct {
     typed: *const TypedProgram,
     result: MvsResult,
     states: std.AutoHashMap(VarId, VarState),
+    /// Depth of enclosing `react { ... }` blocks (> 0 means temporaries allocate on scratch arena).
+    react_depth: usize = 0,
+    /// Variables declared inside the current `react` block (so outer vars can be identified).
+    react_local_vars: std.AutoHashMap(VarId, void),
 
     pub fn init(arena: std.mem.Allocator, diags: *Diagnostics, typed: *const TypedProgram) MvsChecker {
         return .{
@@ -56,6 +65,7 @@ pub const MvsChecker = struct {
             .typed = typed,
             .result = MvsResult.init(arena),
             .states = std.AutoHashMap(VarId, VarState).init(arena),
+            .react_local_vars = std.AutoHashMap(VarId, void).init(arena),
         };
     }
 
@@ -68,8 +78,21 @@ pub const MvsChecker = struct {
         return self.result;
     }
 
+    pub fn checkLoaded(self: *MvsChecker, loaded: *const LoadedProgram) !MvsResult {
+        for (loaded.modules) |*mod| {
+            for (mod.program.decls) |*decl| {
+                if (decl.kind == .fn_decl) {
+                    try self.checkFn(&decl.kind.fn_decl);
+                }
+            }
+        }
+        return self.result;
+    }
+
     fn checkFn(self: *MvsChecker, f: *const ast.FnDecl) !void {
         self.states.clearRetainingCapacity();
+        self.react_local_vars.clearRetainingCapacity();
+        self.react_depth = 0;
 
         for (f.params) |*p| {
             if (self.typed.param_vars.get(p)) |vinfo| {
@@ -92,11 +115,20 @@ pub const MvsChecker = struct {
                 try self.checkExpr(vd.init, true);
                 if (self.typed.var_decls.get(stmt)) |vinfo| {
                     try self.states.put(vinfo.id, .live);
+                    if (self.react_depth > 0) {
+                        try self.react_local_vars.put(vinfo.id, {});
+                        if (self.isScratchExpr(vd.init)) {
+                            try self.result.scratch_vars.put(vinfo.id, {});
+                        }
+                    }
                 }
             },
             .return_stmt => |rs| {
                 if (rs.value) |val| {
                     try self.checkExpr(val, true);
+                    if (self.react_depth > 0 and self.isScratchExpr(val)) {
+                        self.diags.reportError(val.span, "cannot return scratch-allocated value from 'react' block without '.to_owned()'", .{});
+                    }
                 }
             },
             .if_stmt => |ifs| {
@@ -119,7 +151,6 @@ pub const MvsChecker = struct {
                     else_states = self.states;
                 }
 
-                // Merge: if moved in EITHER branch, mark moved.
                 self.states = saved;
                 var it = self.states.iterator();
                 while (it.next()) |entry| {
@@ -141,11 +172,30 @@ pub const MvsChecker = struct {
                 try self.checkExpr(fs.iterable, false);
                 if (self.typed.var_decls.get(stmt)) |vinfo| {
                     try self.states.put(vinfo.id, .live);
+                    if (self.react_depth > 0) try self.react_local_vars.put(vinfo.id, {});
                 }
                 const pre_loop = try self.cloneStates();
                 try self.checkBlock(&fs.body);
                 self.checkLoopMoves(&pre_loop, fs.body.span);
             },
+            .parallel_for => |fs| {
+                try self.checkExpr(fs.iterable, false);
+                if (self.typed.var_decls.get(stmt)) |vinfo| {
+                    try self.states.put(vinfo.id, .live);
+                }
+                const pre_loop = try self.cloneStates();
+                try self.checkBlock(&fs.body);
+                self.checkLoopMoves(&pre_loop, fs.body.span);
+            },
+            .parallel_block => |*blk| {
+                try self.checkBlock(blk);
+            },
+            .react_block => |*blk| {
+                self.react_depth += 1;
+                defer self.react_depth -= 1;
+                try self.checkBlock(blk);
+            },
+            .sync_stmt, .comptime_assert => {},
             .match_stmt => |ms| {
                 try self.checkExpr(ms.scrutinee, false);
                 var merged = try self.cloneStates();
@@ -156,6 +206,7 @@ pub const MvsChecker = struct {
                     if (self.typed.match_arm_bindings.get(arm)) |bindings| {
                         for (bindings) |b| {
                             try self.states.put(b.id, .live);
+                            if (self.react_depth > 0) try self.react_local_vars.put(b.id, {});
                         }
                     }
                     switch (arm.body) {
@@ -174,19 +225,69 @@ pub const MvsChecker = struct {
             },
             .assign_stmt => |as| {
                 try self.checkExpr(as.value, as.op == .assign);
+
+                // Scratch arena escape check: cannot assign scratch value to outer persistent var!
+                if (self.react_depth > 0 and self.isScratchExpr(as.value)) {
+                    if (self.getRootVar(as.target)) |target_vi| {
+                        if (!self.react_local_vars.contains(target_vi.id)) {
+                            self.diags.reportError(as.value.span, "scratch arena escape violation: cannot assign scratch-allocated value to outer persistent variable '{s}'; call '.to_owned()' first", .{target_vi.name});
+                        }
+                    }
+                }
+
                 if (as.op == .assign and as.target.kind == .path) {
-                    // Whole-variable reassignment restores Live!
                     if (self.typed.ident_refs.get(as.target)) |vinfo| {
                         try self.states.put(vinfo.id, .live);
                         return;
                     }
                 }
-                // Field/index assignment or compound assignment requires target to be Live.
                 try self.checkExpr(as.target, false);
             },
             .expr_stmt => |e| {
                 try self.checkExpr(e, false);
             },
+        }
+    }
+
+    fn isScratchExpr(self: *const MvsChecker, expr: *const ast.Expr) bool {
+        if (self.react_depth == 0) return false;
+        switch (expr.kind) {
+            .path => {
+                if (self.typed.ident_refs.get(expr)) |vi| {
+                    return self.result.scratch_vars.contains(vi.id);
+                }
+                return false;
+            },
+            .list_lit => return true,
+            .binary => |b| {
+                const lt = self.typed.getExprType(b.left);
+                return b.op == .add and lt.* == .string_t;
+            },
+            .call => {
+                if (self.typed.call_targets.get(expr)) |ct| {
+                    if (ct == .method) {
+                        return switch (ct.method) {
+                            .string_to_owned, .list_to_owned => false,
+                            .string_trim => true,
+                            else => false,
+                        };
+                    }
+                }
+                return false;
+            },
+            else => return false,
+        }
+    }
+
+    fn getRootVar(self: *const MvsChecker, expr: *const ast.Expr) ?types_mod.VarInfo {
+        var cur = expr;
+        while (true) {
+            switch (cur.kind) {
+                .field_access => |fa| cur = fa.object,
+                .index => |ix| cur = ix.object,
+                .path => return self.typed.ident_refs.get(cur),
+                else => return null,
+            }
         }
     }
 
@@ -205,17 +306,22 @@ pub const MvsChecker = struct {
         }
     }
 
-    /// Checks an expression for use-after-move and call-site exclusivity.
-    /// If `consume` is true and `expr` is a local variable of heap-backed type,
-    /// ownership is transferred (variable is marked Moved).
     fn checkExpr(self: *MvsChecker, expr: *const ast.Expr, consume: bool) anyerror!void {
         switch (expr.kind) {
             .int_lit, .float_lit, .string_lit, .char_lit, .bool_lit => {},
+            .bg_expr => |inner| {
+                try self.checkExpr(inner, false);
+            },
             .path => {
                 if (self.typed.ident_refs.get(expr)) |vinfo| {
                     const st = self.states.get(vinfo.id) orelse .live;
                     if (st == .moved) {
-                        self.diags.reportError(expr.span, "use of moved value '{s}'", .{vinfo.name});
+                        if (vinfo.ty.* == .typestate_t) {
+                            const kind_str = if (vinfo.ty.typestate_t.kind == .file) "closed File" else "waited Process";
+                            self.diags.reportError(expr.span, "use of {s} '{s}' (typestate resource already consumed)", .{ kind_str, vinfo.name });
+                        } else {
+                            self.diags.reportError(expr.span, "use of moved value '{s}'", .{vinfo.name});
+                        }
                         return;
                     }
                     if (consume and self.typed.registry.isHeapBacked(vinfo.ty)) {
@@ -262,7 +368,6 @@ pub const MvsChecker = struct {
             return;
         };
 
-        // Step 1: Collect call-site accesses for Law of Exclusivity check.
         var accesses: std.ArrayList(Access) = .empty;
 
         switch (target) {
@@ -283,7 +388,31 @@ pub const MvsChecker = struct {
                 if (callee.kind == .field_access) {
                     const recv = callee.kind.field_access.object;
                     const recv_excl = switch (mk) {
-                        .list_push, .list_resize, .cmd_pipe, .cmd_output => true,
+                        .list_push,
+                        .list_resize,
+                        .cmd_pipe,
+                        .cmd_output,
+                        .cmd_spawn,
+                        .file_close,
+                        .process_wait,
+                        .map_insert,
+                        .map_remove,
+                        .set_insert,
+                        .set_remove,
+                        .slot_map_insert,
+                        .slot_map_remove,
+                        .graph_add_node,
+                        .graph_add_edge,
+                        .graph_remove_node,
+                        .tree_add_root,
+                        .tree_add_child,
+                        .tree_remove,
+                        .linked_list_push_back,
+                        .linked_list_push_front,
+                        .linked_list_pop_front,
+                        .linked_list_pop_back,
+                        .linked_list_remove,
+                        => true,
                         else => false,
                     };
                     if (try self.extractAccess(recv, recv_excl, recv.span)) |acc| {
@@ -306,7 +435,7 @@ pub const MvsChecker = struct {
             },
         }
 
-        // Check all pairs of accesses for exclusivity violations!
+        // Check all pairs of accesses for exclusivity violations.
         for (accesses.items, 0..) |a, i| {
             for (accesses.items[i + 1 ..]) |b| {
                 if (a.root_var == b.root_var and (a.is_exclusive or b.is_exclusive)) {
@@ -321,7 +450,7 @@ pub const MvsChecker = struct {
             }
         }
 
-        // Step 2: Check sub-expressions and apply moves.
+        // Apply moves & consuming typestate transitions.
         switch (target) {
             .user_fn => |fname| {
                 const fn_def = self.typed.registry.fns.get(fname);
@@ -336,28 +465,38 @@ pub const MvsChecker = struct {
             .method => |mk| {
                 if (callee.kind == .field_access) {
                     const recv = callee.kind.field_access.object;
-                    const recv_move = (mk == .cmd_pipe or mk == .cmd_output);
+                    const recv_move = switch (mk) {
+                        .cmd_pipe, .cmd_output, .cmd_spawn, .file_close, .process_wait => true,
+                        else => false,
+                    };
                     try self.checkExpr(recv, recv_move);
                 }
+                const arg_move = switch (mk) {
+                    .list_push,
+                    .cmd_pipe,
+                    .map_insert,
+                    .set_insert,
+                    .slot_map_insert,
+                    .graph_add_node,
+                    .graph_add_edge,
+                    .tree_add_root,
+                    .tree_add_child,
+                    .linked_list_push_back,
+                    .linked_list_push_front,
+                    .ring_buffer_push,
+                    .channel_send,
+                    => true,
+                    else => false,
+                };
                 for (args) |arg| {
-                    const arg_move = (mk == .list_push or mk == .cmd_pipe);
                     try self.checkExpr(arg.expr, arg_move);
                 }
             },
             .option_some, .result_ok, .result_err, .enum_variant => {
-                for (args) |arg| {
-                    try self.checkExpr(arg.expr, true);
-                }
-            },
-            .builtin_cmd => {
-                for (args) |arg| {
-                    try self.checkExpr(arg.expr, false);
-                }
+                for (args) |arg| try self.checkExpr(arg.expr, true);
             },
             else => {
-                for (args) |arg| {
-                    try self.checkExpr(arg.expr, false);
-                }
+                for (args) |arg| try self.checkExpr(arg.expr, false);
             },
         }
     }
@@ -397,7 +536,6 @@ pub const MvsChecker = struct {
                 },
                 .path => {
                     if (self.typed.ident_refs.get(cur)) |vinfo| {
-                        // Reverse segments so they go from root -> leaf.
                         std.mem.reverse(PathSegment, rev_segs.items);
                         return .{
                             .root_var = vinfo.id,
@@ -428,9 +566,6 @@ fn cloneMap(arena: std.mem.Allocator, src: *const std.AutoHashMap(VarId, VarStat
     return dst;
 }
 
-/// Returns true if two access paths on the same root variable may overlap.
-/// Disjoint struct fields (`a.x`, `a.y`) and distinct constant indices (`a[0]`, `a[1]`)
-/// return false; prefixes (`a`, `a.x`) and dynamic indices (`a[i]`, `a[j]`) return true.
 pub fn pathsOverlap(a: []const PathSegment, b: []const PathSegment) bool {
     const min_len = @min(a.len, b.len);
     var i: usize = 0;
